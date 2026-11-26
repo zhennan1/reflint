@@ -1,0 +1,30 @@
+[project]
+name = "reflint"
+version = "0.1.0"
+description = "溯引：投稿前参考文献自查 Agent（作者侧，四态结论，覆盖中文文献）"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+dependencies = [
+    "httpx>=0.27",
+]
+
+[project.optional-dependencies]
+web = ["fastapi>=0.110", "uvicorn>=0.29", "python-multipart>=0.0.9"]
+pdf = ["pypdf>=4.0"]
+
+[project.scripts]
+reflint = "reflint.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/reflint"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
