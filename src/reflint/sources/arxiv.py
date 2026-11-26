@@ -1,0 +1,61 @@
+"""arXiv：预印本。arXiv ID 是否存在以它为准。"""
+
+from __future__ import annotations
+
+import re
+import xml.etree.ElementTree as ET
+from typing import List
+
+from ..models import Candidate, Reference
+from .base import Resolution, Source, SourceError
+
+API = "https://export.arxiv.org/api/query"
+NS = {"a": "http://www.w3.org/2005/Atom"}
+
+
+def _entries(xml_text: str) -> List[Candidate]:
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as e:
+        raise SourceError("arXiv 返回的 XML 无法解析") from e
+    out: List[Candidate] = []
+    for e in root.findall("a:entry", NS):
+        eid = (e.findtext("a:id", default="", namespaces=NS) or "").strip()
+        title = " ".join((e.findtext("a:title", default="", namespaces=NS) or "").split())
+        # 查询不存在的 ID 时，arXiv 会返回一个标题为 "Error" 的条目
+        if not eid or title.lower() == "error":
+            continue
+        published = e.findtext("a:published", default="", namespaces=NS) or ""
+        m = re.search(r"abs/(.+?)(v\d+)?$", eid)
+        out.append(
+            Candidate(
+                source="arxiv",
+                title=title,
+                authors=[
+                    a.findtext("a:name", default="", namespaces=NS)
+                    for a in e.findall("a:author", NS)
+                ],
+                year=int(published[:4]) if published[:4].isdigit() else None,
+                venue="arXiv",
+                url=eid,
+                record_id=m.group(1) if m else eid,
+            )
+        )
+    return out
+
+
+class ArxivSource(Source):
+    name = "arxiv"
+    languages = frozenset({"en"})
+    identifiers = frozenset({"arxiv"})
+
+    def resolve_arxiv(self, arxiv_id: str) -> Resolution:
+        r = self._get(API, {"id_list": arxiv_id})
+        found = _entries(r.text) if r is not None else []
+        if not found:
+            return Resolution(found=False, authoritative=True)
+        return Resolution(found=True, candidate=found[0])
+
+    def search(self, ref: Reference, query: str, limit: int = 5) -> List[Candidate]:
+        r = self._get(API, {"search_query": f'ti:"{query}"', "max_results": str(limit)})
+        return _entries(r.text) if r is not None else []
