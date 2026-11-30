@@ -14,14 +14,14 @@ from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
 from .matching import CLOSE_TITLE, SAME_TITLE, UNRELATED_TITLE, compare, score
-from .models import Candidate, CheckResult, FieldDiff, Reference, Severity, SourceAttempt, Status
+from .models import AttemptStatus, Candidate, CheckResult, FieldDiff, Reference, Severity, SourceAttempt, Status
 
 
 @dataclass
 class Evidence:
     """Agent 收集到的全部证据，交给 decide() 做判定。"""
 
-    identifier_missing: List[str] = field(default_factory=list)  # 权威否定的来源，如 "crossref"
+    identifier_missing: List[str] = field(default_factory=list)  # 确认所管辖标识符不存在的来源
     identifier_hits: List[Candidate] = field(default_factory=list)  # 按标识符查到的记录
     search_hits: List[Candidate] = field(default_factory=list)
     attempts: List[SourceAttempt] = field(default_factory=list)
@@ -73,7 +73,7 @@ def decide(ref: Reference, ev: Evidence) -> CheckResult:
         return result
 
     if title_found:
-        if ev.identifier_missing:
+        if ev.identifier_missing and not ev.identifier_hits:
             result.status = Status.METADATA_MISMATCH
             result.reasons.append(
                 f"文献存在，但所给标识符在 {'、'.join(ev.identifier_missing)} 中不存在，请改用记录中的标识符"
@@ -87,7 +87,11 @@ def decide(ref: Reference, ev: Evidence) -> CheckResult:
         return result
 
     # 走到这里：按标题没找到可信匹配
-    if ev.identifier_missing:
+    title_checks = [attempt for attempt in ev.attempts if attempt.action == "search"]
+    checked_title = ref.title and title_checks and all(
+        attempt.status in (AttemptStatus.HIT, AttemptStatus.MISS) for attempt in title_checks
+    )
+    if checked_title and ev.identifier_missing and not ev.identifier_hits:
         result.status = Status.SUSPECTED_FABRICATED
         result.best, result.title_similarity, result.diffs = None, None, []
         result.reasons.append(
@@ -95,7 +99,7 @@ def decide(ref: Reference, ev: Evidence) -> CheckResult:
         )
         return result
 
-    if ev.identifier_hits and ref.title:
+    if checked_title and ev.identifier_hits:
         id_sim, _ = compare(ref, ev.identifier_hits[0])
         if id_sim < UNRELATED_TITLE:
             result.status = Status.SUSPECTED_FABRICATED
