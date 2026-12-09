@@ -12,6 +12,8 @@ dependencies = [
 [project.optional-dependencies]
 web = ["fastapi>=0.110", "uvicorn>=0.29", "python-multipart>=0.0.9"]
 pdf = ["pypdf>=4.0"]
+# anthropic 2.x 要求 Python 3.10+；Python 3.9 上装不上这个 extra，其余功能不受影响
+llm = ["anthropic>=2.18; python_version >= '3.10'"]
 
 [project.scripts]
 reflint = "reflint.cli:main"

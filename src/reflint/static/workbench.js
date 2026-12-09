@@ -8,6 +8,11 @@ const checkButton = byId("check");
 const actionLabels = {search: "题名检索", resolve_doi: "DOI 核验", resolve_arxiv: "arXiv ID 核验"};
 const attemptLabels = {hit: "返回记录", registered: "已注册，无元数据", miss: "未收录或无结果", not_found: "来源明确未找到", error: "查询失败", skipped: "已跳过"};
 const fieldLabels = {title: "题名", authors: "作者", year: "年份", venue: "出处", doi: "DOI"};
+const llmTaskLabels = {extract: "字段提取", same_work: "同一文献判断"};
+const llmOutcomeLabels = {
+  parsed: "已从原文提取字段", no_result: "未提取到题名或标识符", same: "是同一文献",
+  different: "不是同一文献", unsure: "无法判断", error: "调用失败", skipped: "未发送",
+};
 let confirmedInput;
 let report;
 
@@ -29,6 +34,7 @@ function resetPreview() {
   confirmedInput = undefined;
   byId("preview").hidden = true;
   byId("preview-list").replaceChildren();
+  byId("preview-llm").hidden = true;
   byId("error").hidden = true;
   byId("check-error").hidden = true;
   resetReport();
@@ -105,6 +111,11 @@ form.addEventListener("submit", async (event) => {
     const data = await send("/api/preview", snapshot);
     confirmedInput = snapshot;
     byId("preview-summary").textContent = "已识别 " + data.references.length + " 条。确认这些内容是参考文献后再开始核查。";
+    const llmNote = byId("preview-llm");
+    llmNote.textContent = data.llm
+      ? "已启用 LLM 辅助：解析不出题名的条目、题名相近需要确认的条目，会单条发送到 " + data.llm.host + "（模型 " + data.llm.model + "）。"
+      : "";
+    llmNote.hidden = !data.llm;
     for (const ref of data.references) {
       const suffix = ref.title ? "" : "（未提取到题名）";
       const heading = ref.title || ref.doi || ref.arxiv_id || ref.key || "待核对条目";
@@ -188,6 +199,12 @@ function resultRow(result, position) {
     ));
   }
   if (result.coverage_note) detail.append(node("p", result.coverage_note, "hint"));
+  if (result.llm && result.llm.length) {
+    addList(detail, "LLM 参与", result.llm.map((use) =>
+      (llmTaskLabels[use.task] || use.task) + "（" + use.model + "）：" +
+      (llmOutcomeLabels[use.outcome] || use.outcome) + (use.note ? "，" + use.note : "")
+    ));
+  }
   const attempts = result.attempts.map((attempt) =>
     [attempt.source, actionLabels[attempt.action] || attempt.action, attemptLabels[attempt.status] || attempt.status, attempt.note]
       .filter(Boolean).join(" · ")

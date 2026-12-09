@@ -134,3 +134,53 @@ def test_crossref_miss_and_budget_limit_preserve_uncertainty():
         assert results[1].attempts[0].status == AttemptStatus.SKIPPED
     finally:
         client.close()
+
+
+def test_preview_discloses_llm_service(http, monkeypatch):
+    pytest.importorskip("anthropic")
+    assert http.post("/api/preview", content=BIB, headers=HEADERS).json()["llm"] is None
+    monkeypatch.setenv("REFLINT_LLM", "anthropic")
+    monkeypatch.setenv("REFLINT_LLM_API_KEY", "sk-test")
+    response = http.post("/api/preview", content=BIB, headers=HEADERS)
+    assert response.status_code == 200
+    assert response.json()["llm"] == {"host": "api.anthropic.com", "model": "claude-opus-5-5"}
+
+
+def test_preview_discloses_chat_completions_service(http, monkeypatch):
+    monkeypatch.setenv("REFLINT_LLM", "openai")
+    monkeypatch.setenv("REFLINT_LLM_BASE_URL", "https://llm.example.cn/v1")
+    monkeypatch.setenv("REFLINT_LLM_API_KEY", "sk-test")
+    monkeypatch.setenv("REFLINT_LLM_MODEL", "compat-model")
+    response = http.post("/api/preview", content=BIB, headers=HEADERS)
+    assert response.status_code == 200
+    assert response.json()["llm"] == {"host": "llm.example.cn", "model": "compat-model"}
+
+
+@pytest.mark.parametrize("route", ["/api/preview", "/api/check"])
+def test_llm_misconfiguration_fails_before_any_query(http, monkeypatch, route):
+    monkeypatch.setattr(web, "Checker", lambda **_: pytest.fail("LLM 配置有误时不应开始核查"))
+    monkeypatch.setenv("REFLINT_LLM", "unknown")
+    response = http.post(route, content=BIB, headers=HEADERS)
+    assert response.status_code == 503
+    assert "REFLINT_LLM" in response.json()["detail"]
+
+    monkeypatch.setenv("REFLINT_LLM", "anthropic")
+    monkeypatch.setenv("REFLINT_LLM_BASE_URL", "https://llm.example.cn")
+    response = http.post(route, content=BIB, headers=HEADERS)
+    assert response.status_code == 503
+    assert "LLM 配置不完整" in response.json()["detail"]
+
+
+def test_legacy_form_entry_never_uses_llm(http, monkeypatch):
+    class OfflineChecker:
+        def check_all(self, refs):
+            return [CheckResult(ref, Status.UNVERIFIED) for ref in refs]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(web, "Checker", OfflineChecker)
+    monkeypatch.setattr(web, "_make_llm", lambda: pytest.fail("旧入口没有预览步骤，不应启用 LLM"))
+    response = http.post("/check", data={"text": '[1] E. Example, "A literal title," 2021.'})
+    assert response.status_code == 200
+    assert "LLM" not in response.text

@@ -6,7 +6,7 @@ import json
 from collections import Counter
 from typing import List, Optional
 
-from .models import Candidate, CheckResult, Status
+from .models import Candidate, CheckResult, LLMUse, Status
 
 USAGE_NOTICE = (
     "本报告供作者在提交前自查使用。“未能核实”只表示在已查询的数据源中没有找到，"
@@ -20,6 +20,27 @@ ICON = {
     Status.UNVERIFIED: "❔",
     Status.SUSPECTED_FABRICATED: "❌",
 }
+
+LLM_TASK_LABELS = {"extract": "字段提取", "same_work": "同一文献判断"}
+LLM_OUTCOME_LABELS = {
+    "parsed": "已从原文提取字段",
+    "no_result": "未提取到题名或标识符",
+    "same": "是同一文献",
+    "different": "不是同一文献",
+    "unsure": "无法判断",
+    "error": "调用失败",
+    "skipped": "未发送",
+}
+
+
+def describe_llm(use: LLMUse) -> str:
+    task = LLM_TASK_LABELS.get(use.task, use.task)
+    text = f"{task}（{use.model}）：{LLM_OUTCOME_LABELS.get(use.outcome, use.outcome)}"
+    return f"{text}，{use.note}" if use.note else text
+
+
+def _llm_says_different(r: CheckResult) -> bool:
+    return any(u.task == "same_work" and u.outcome == "different" for u in r.llm)
 
 
 def to_bibtex(c: Candidate, key: Optional[str] = None) -> str:
@@ -56,6 +77,13 @@ def to_markdown(results: List[CheckResult]) -> str:
     lines.append("|---|---|")
     for s in Status:
         lines.append(f"| {ICON[s]} {s.label_zh} | {counts.get(s, 0)} |")
+    llm_count = sum(1 for r in results if r.llm)
+    if llm_count:
+        lines += [
+            "",
+            f"其中 {llm_count} 条调用了 LLM，见各条的“LLM 参与”。LLM 只提取字段、判断是否同一文献，"
+            "结论由规则给出；字段由 LLM 提取的条目不会被判为“疑似虚构”。",
+        ]
     lines += ["", "## 逐条结果", ""]
 
     for i, r in enumerate(results, 1):
@@ -75,7 +103,12 @@ def to_markdown(results: List[CheckResult]) -> str:
                 lines.append(f"  - {d.field}（{d.severity.value}）：你写的是 `{d.ours}`，记录是 `{d.theirs}`")
         if r.coverage_note:
             lines.append(f"- 覆盖说明：{r.coverage_note}")
-        if r.status == Status.METADATA_MISMATCH and r.best:
+        if r.llm:
+            lines.append("- LLM 参与：" + "；".join(describe_llm(u) for u in r.llm))
+        if r.status == Status.METADATA_MISMATCH and r.best and _llm_says_different(r):
+            # 记录可能是另一篇文献，照着它改会把引用换成别的文献
+            lines.append("- 修正建议：LLM 认为匹配记录并非同一文献，不给出修正建议，请对照原文自行核对。")
+        elif r.status == Status.METADATA_MISMATCH and r.best:
             lines += [
                 "- 修正建议（请阅读原文确认后再替换）：",
                 "",

@@ -95,6 +95,17 @@ class SourceAttempt:
 
 
 @dataclass
+class LLMUse:
+    """LLM 参与核查的一次记录，写进报告，标明哪些结论经过了 LLM。"""
+
+    task: str  # "extract"：解析失败的条目交给 LLM 提取字段；"same_work"：题名相近时判断是否同一文献
+    model: str
+    # extract：parsed / no_result；same_work：same / different / unsure；两者都可能是 error / skipped
+    outcome: str
+    note: str = ""
+
+
+@dataclass
 class CheckResult:
     reference: Reference
     status: Status
@@ -104,6 +115,7 @@ class CheckResult:
     attempts: List[SourceAttempt] = field(default_factory=list)
     reasons: List[str] = field(default_factory=list)
     coverage_note: str = ""
+    llm: List[LLMUse] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         d = asdict(self)
