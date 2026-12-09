@@ -3,7 +3,8 @@ from __future__ import annotations
 import re
 from typing import Optional
 
-DOI_RE = re.compile(r"\b(10\.\d{4,9}/[^\s,;\"'<>\]}]+)", re.I)
+# 中文标点（全角逗号、句号等）不会出现在 DOI 里，GB/T 7714 条目常把它们紧接在 DOI 后面
+DOI_RE = re.compile(r"\b(10\.\d{4,9}/[^\s,;\"'<>\]}\u3000-\u303f\uff01-\uff0f\uff1a-\uff20]+)", re.I)
 ARXIV_RE = re.compile(
     r"(?:arxiv[:\s/]*|arxiv\.org/(?:abs|pdf)/)(\d{4}\.\d{4,5}|[a-z\-]+(?:\.[A-Z]{2})?/\d{7})(?:v\d+)?",
     re.I,
@@ -18,7 +19,13 @@ def detect_lang(text: str) -> str:
 
 def find_doi(text: str) -> Optional[str]:
     m = DOI_RE.search(text or "")
-    return m.group(1).rstrip(".").lower() if m else None
+    if not m:
+        return None
+    doi = m.group(1).rstrip(".")
+    # "(doi:10.1/x)" 会把右括号一起截进来；DOI 里成对的括号要保留
+    while doi.endswith(")") and doi.count(")") > doi.count("("):
+        doi = doi[:-1].rstrip(".")
+    return doi.lower()
 
 
 def find_arxiv(text: str) -> Optional[str]:

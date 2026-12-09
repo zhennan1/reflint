@@ -8,11 +8,11 @@
 
 ## 一些想法
 
-- **中文数据源**：这是我们和现有工具拉开差距的地方，现在还是空的。候选有万方、国家哲学社会科学文献中心、中文 DOI、百度学术等，调研记录可以写进 [docs/zh-sources.md](docs/zh-sources.md)。
+- **中文数据源**：这是我们和现有工具拉开差距的地方。万方开放平台已接入但还没用真实 key 实测，拿到 key 后先在中文样例上核对检索结果，再评估中文条目能否判"疑似虚构"。其他候选的调研结论在 [docs/zh-sources.md](docs/zh-sources.md)。
 - **评测**：现在的评测集只有 5 条。可以扩充中英文文献、构造假文献，拿 RefChecker 做对比。
 - **Web 界面**：现在只有一个文本框，怎么好用怎么改。中期视频和用户试用都要靠它。
 - **LLM**：已接入 Anthropic Messages API 和 OpenAI 兼容的 Chat Completions 接口（`llm_anthropic.py`、`llm_chat.py`），默认关闭，用法见 README。还可以做：在评测集上对比开关 LLM 的结果；放宽触发条件（目前只处理拿不到题名和标识符的条目、题名相似度 0.80–0.93 的条目）。
-- **更多数据源**：Semantic Scholar、DataCite，DBLP 可以考虑用官方数据转储。
+- **更多数据源**：Semantic Scholar（不带 key 的检索请求基本都被限流）、DataCite（doi.org 能确认 DataCite DOI 存在，但没有元数据），DBLP 可以考虑用官方数据转储。
 - **比对和报告**：副标题、中文作者的拼音写法、出处缩写、GB/T 7714 格式输出，都还比较粗糙。
 - **找用户**：用户采纳占 10 分，越早让同学试用越好。
 

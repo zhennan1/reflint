@@ -15,6 +15,8 @@
 
 "查不到"永远不会被判成"疑似虚构"。这条规则写在代码里（`src/reflint/verdict.py`），有测试守着，不依赖提示词。
 
+中文文献在现有数据源里的标题覆盖不完整，"按标题也搜不到"不能当作证据，所以中文条目暂不判"疑似虚构"。所给 DOI 不存在或指向别的文献时，报告会提示核对。
+
 ## 快速开始
 
 需要 [uv](https://docs.astral.sh/uv/)。
@@ -105,13 +107,21 @@ uv run reflint check refs.bib --llm
      → 报告：结论 + 证据链接 + 修复建议 + LLM 参与记录（report.py）
 ```
 
-当前接入的数据源：Crossref、OpenAlex、arXiv。DBLP 已写好但默认关闭（在线 API 返回人机验证页）。中文数据源还在调研，见 [docs/zh-sources.md](docs/zh-sources.md)。
+当前接入的数据源：
+
+- Crossref、OpenAlex：DOI 查询和标题检索；
+- doi.org：Crossref、OpenAlex 都没有某个 DOI 时，查它的注册机构，确认 DOI 是否存在。知网（CNKI）和中文 DOI（ISTIC）注册的 DOI 也能确认，但拿不到题名等元数据；
+- 万方数据开放平台：设置 `WFDATA_APP_KEY` 后启用，只用于中文文献的标题检索和 DOI 查询；
+- arXiv：arXiv ID 查询和标题检索；
+- DBLP：已写好但默认关闭（在线 API 返回人机验证页）。
+
+知网、百度学术等中文数据库的调研结论见 [docs/zh-sources.md](docs/zh-sources.md)。
 
 ## 由代码强制的限制
 
 | 限制 | 位置 | 测试 |
 |---|---|---|
-| 只访问白名单里的学术数据库域名，只发 GET，不跟随重定向 | `net.py` | `tests/test_net.py` |
+| 只访问白名单里的学术数据库域名，只发 GET，不跟随重定向；只接受 POST 的检索接口（万方）逐个登记 | `net.py` | `tests/test_net.py` |
 | 单次请求长度有上限，防止把稿件正文发出去 | `net.py` | `tests/test_net.py` |
 | 查不到或查询失败不能判为"疑似虚构" | `verdict.py` | `tests/test_verdict.py` |
 | LLM 只收到单条参考文献；提取的字段必须出现在原文中；LLM 不能产生"疑似虚构" | `llm.py`、`agent.py` | `tests/test_llm.py` |
@@ -135,7 +145,7 @@ src/reflint/
   models.py      数据模型与四态定义
   net.py         受限出网客户端
   parsing/       BibTeX / LaTeX / 纯文本 / PDF 解析
-  sources/       数据源适配器（crossref, openalex, arxiv, dblp, chinese）
+  sources/       数据源适配器（crossref, openalex, doiorg, wanfang, arxiv, dblp）
   matching.py    字段比对
   verdict.py     四态判定
   agent.py       核查流程编排

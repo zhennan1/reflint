@@ -2,8 +2,9 @@
 
 方案要求"关键限制须由程序强制执行，不能仅依赖提示词"。这里强制三条：
 1. 只能访问白名单里的学术数据库域名；
-2. 只允许 GET，只读；
-3. 单次请求的查询参数总长度有上限，防止把稿件正文发出去。
+2. 只读。只允许 GET；唯一的例外是 POST_ENDPOINTS 里登记的检索接口（万方检索只接受 POST），
+   通用的 post 方法不存在；
+3. 单次请求的查询参数（POST 时是请求体）总长度有上限，防止把稿件正文发出去。
 
 所有数据源都必须通过 SafeClient 出网，tests/test_net.py 检查这几条。
 """
@@ -11,10 +12,11 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 import threading
 import time
-from typing import Dict, Mapping, Optional
+from typing import Any, Dict, FrozenSet, Mapping, Optional, Tuple
 from urllib.parse import urlencode, urlsplit
 
 import httpx
@@ -28,6 +30,15 @@ ALLOWED_HOSTS = frozenset(
         "export.arxiv.org",
         "dblp.org",
         "api.semanticscholar.org",
+        "doi.org",  # 只用 /doiRA/ 查注册机构，不跟随跳转到出版社页面
+        "api.wfdata.com",  # 万方开放平台，需要 WFDATA_APP_KEY
+    }
+)
+
+# 只接受 POST 的只读检索接口：(域名, 路径)。不在这里的地址一律不能 POST。
+POST_ENDPOINTS: FrozenSet[Tuple[str, str]] = frozenset(
+    {
+        ("api.wfdata.com", "/openwanfang/getQuery"),
     }
 )
 
@@ -42,6 +53,11 @@ class EgressDenied(RuntimeError):
     """违反出网策略。这是程序错误，不应被吞掉。"""
 
 
+def _check_size(size: int) -> None:
+    if size > MAX_QUERY_CHARS:
+        raise EgressDenied(f"请求过长（{size} 字符），疑似外发了正文")
+
+
 def _user_agent() -> str:
     # Crossref 礼貌池需要联系方式；由部署者通过环境变量提供，代码里不写任何个人信息。
     mailto = os.environ.get("REFLINT_MAILTO")
@@ -53,11 +69,13 @@ class SafeClient:
     def __init__(
         self,
         allowed_hosts: frozenset = ALLOWED_HOSTS,
+        post_endpoints: FrozenSet[Tuple[str, str]] = POST_ENDPOINTS,
         timeout: float = 15.0,
         min_interval: float = 0.2,
         transport: Optional[httpx.BaseTransport] = None,
     ) -> None:
         self.allowed_hosts = allowed_hosts
+        self.post_endpoints = post_endpoints
         self.min_interval = min_interval
         self._custom_transport = transport is not None
         self._last: Dict[str, float] = {}
@@ -70,14 +88,16 @@ class SafeClient:
         )
 
     def check(self, url: str, params: Optional[Mapping[str, str]] = None) -> None:
+        parts = self._check_target(url)
+        _check_size(len(parts.path) + len(parts.query) + len(urlencode(params or {})))
+
+    def _check_target(self, url: str):
         parts = urlsplit(url)
         if parts.scheme != "https":
             raise EgressDenied(f"只允许 https：{url}")
         if parts.hostname not in self.allowed_hosts:
             raise EgressDenied(f"域名不在白名单：{parts.hostname}")
-        size = len(parts.path) + len(parts.query) + len(urlencode(params or {}))
-        if size > MAX_QUERY_CHARS:
-            raise EgressDenied(f"请求过长（{size} 字符），疑似外发了正文")
+        return parts
 
     def _throttle(self, host: str) -> None:
         with self._lock:
@@ -93,6 +113,19 @@ class SafeClient:
             return self._get_arxiv(url, params)
         self._throttle(host)
         return self._client.get(url, params=params)
+
+    def post_json(
+        self, url: str, payload: Any, headers: Optional[Mapping[str, str]] = None
+    ) -> httpx.Response:
+        """只用于 POST_ENDPOINTS 里登记的检索接口。请求体按实际发送的文本计长度。"""
+        parts = self._check_target(url)
+        if parts.query or (parts.hostname, parts.path) not in self.post_endpoints:
+            raise EgressDenied(f"该地址不允许 POST：{url}")
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        _check_size(len(parts.path) + len(body))
+        self._throttle(parts.hostname or "")
+        send_headers = {"Content-Type": "application/json", **(headers or {})}
+        return self._client.post(url, content=body.encode("utf-8"), headers=send_headers)
 
     def _get_arxiv(self, url: str, params: Optional[Mapping[str, str]]) -> httpx.Response:
         global _arxiv_last
