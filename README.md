@@ -44,15 +44,43 @@ Web 单次最多处理 200 条、100,000 字符。应用在内存中读取上传
 
 部署时建议设置 `REFLINT_MAILTO=<联系邮箱>`，Crossref 会把带联系方式的请求分到更稳定的"礼貌池"。
 
+## LLM 辅助（可选）
+
+默认关闭，不调用任何模型。启用后 LLM 只做两件事，结论仍由规则给出：
+
+- 字段提取：规则解析拿不到题名和标识符的条目，由 LLM 摘录字段。原文里找不到的字段一律丢弃，这类条目最多判为"未能核实"。
+- 同一文献判断：结论为"元数据不一致"、题名与数据库记录的相似度在 0.80–0.93 之间时，由 LLM 判断是否同一文献。判断只写进判定依据；LLM 认为不是同一文献时，报告不给修正建议。
+
+每次请求只含一条参考文献（不超过 2,000 字符），同一文献判断时另附对应的数据库记录。报告在每条结果下写明 LLM 参与了哪一步、用的哪个模型。
+
+需要 Python 3.10 或更新版本。本机使用时用浏览器登录 Anthropic Console（`ant` 的安装方法见 [CLI 文档](https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart)），也可以改用 API key：
+
+```bash
+uv sync --extra llm
+ant auth login                      # 或设置 ANTHROPIC_API_KEY
+uv run reflint check refs.bib --llm
+```
+
+用量计入登录时选择的 Console 组织。同一台机器上用 Claude Code 时，如果它提示自己的 `/login` 即将过期或已失效，先运行 `/login`；否则 Claude Code 可能不经确认改用这次登录，此后的对话会发往该 Console 组织并计费。
+
+Web 端设置 `REFLINT_LLM=anthropic` 启用，预览页会写明条目将发往的服务和模型。部署到服务器时使用存放在部署平台密钥管理中的 API key，不要复制本机的登录文件。
+
+| 环境变量 | 作用 |
+|---|---|
+| `REFLINT_LLM` | Web 端开关，设为 `anthropic` 启用 |
+| `REFLINT_LLM_MODEL` | 模型，默认 `claude-opus-5-5` |
+| `REFLINT_LLM_API_KEY` | 只给 reflint 用的 API key，只发往 Anthropic 官方接口。不设时按 Anthropic SDK 的默认顺序取凭据和服务地址（`ANTHROPIC_API_KEY`、`ANTHROPIC_BASE_URL`、`ant auth login` 的登录信息等） |
+| `REFLINT_LLM_BASE_URL` | 改用兼容 Messages API 的其他服务，需同时设置 `REFLINT_LLM_API_KEY` 和 `REFLINT_LLM_MODEL` |
+
 ## 流程
 
 ```
-输入 → 本地解析（parsing/）
+输入 → 本地解析（parsing/）；拿不到题名和标识符时，可选由 LLM 摘录字段（llm.py）
      → 按标识符精确查询（DOI / arXiv ID）
      → 按语言选数据源，标题检索；查不到就改写检索式重查（agent.py）
      → 确定性字段比对（matching.py）
-     → 四态判定（verdict.py）
-     → 报告：结论 + 证据链接 + 修复建议（report.py）
+     → 四态判定（verdict.py）；题名相近时，可选由 LLM 判断是否同一文献，只写进依据
+     → 报告：结论 + 证据链接 + 修复建议 + LLM 参与记录（report.py）
 ```
 
 当前接入的数据源：Crossref、OpenAlex、arXiv。DBLP 已写好但默认关闭（在线 API 返回人机验证页）。中文数据源还在调研，见 [docs/zh-sources.md](docs/zh-sources.md)。
@@ -64,15 +92,16 @@ Web 单次最多处理 200 条、100,000 字符。应用在内存中读取上传
 | 只访问白名单里的学术数据库域名，只发 GET，不跟随重定向 | `net.py` | `tests/test_net.py` |
 | 单次请求长度有上限，防止把稿件正文发出去 | `net.py` | `tests/test_net.py` |
 | 查不到或查询失败不能判为"疑似虚构" | `verdict.py` | `tests/test_verdict.py` |
-| LLM 只收到单条参考文献；LLM 不能产生"疑似虚构" | `agent.py`、`llm.py` | （LLM 后端接入后补测试） |
+| LLM 只收到单条参考文献；提取的字段必须出现在原文中；LLM 不能产生"疑似虚构" | `llm.py`、`agent.py` | `tests/test_llm.py` |
+| 模型服务只访问配置的一个 https 地址，只 POST Messages 接口，不跟随重定向，请求体有上限 | `net.py`、`llm_anthropic.py` | `tests/test_llm.py` |
 | 报告带用途声明；不提供"一键替换成真文献" | `report.py` | `tests/test_matching_report.py` |
 | Web 输入在内存中处理，预览不触发数据库查询 | `web.py` | `tests/test_web.py` |
 
 ## 开发
 
 ```bash
-uv run --extra web pytest      # 单元测试与 Web 接口测试，不联网
-uv run python eval/run_eval.py # 评测，会联网查询
+uv run --extra web --extra llm pytest  # 单元测试与 Web 接口测试，不联网；Python 3.9 上跳过 LLM 后端的测试
+uv run python eval/run_eval.py         # 评测，会联网查询
 ```
 
 分工和待办见 [TODO.md](TODO.md)。
@@ -88,7 +117,7 @@ src/reflint/
   matching.py    字段比对
   verdict.py     四态判定
   agent.py       核查流程编排
-  llm.py         LLM 接口（默认不调用模型）
+  llm.py         LLM 接口与约束（默认不调用模型）；后端在 llm_anthropic.py
   report.py      Markdown / JSON 报告
   cli.py         命令行
   web.py         Web 界面

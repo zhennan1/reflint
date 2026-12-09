@@ -66,3 +66,10 @@ def attention():
 @pytest.fixture
 def other():
     return OTHER
+
+
+@pytest.fixture(autouse=True)
+def _no_llm_env(monkeypatch):
+    """测试不受本机 LLM 配置影响，需要时由测试自己设置。"""
+    for name in ("REFLINT_LLM", "REFLINT_LLM_API_KEY", "REFLINT_LLM_BASE_URL", "REFLINT_LLM_MODEL"):
+        monkeypatch.delenv(name, raising=False)

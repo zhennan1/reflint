@@ -1,11 +1,13 @@
 """核查流程编排。
 
 每条参考文献的处理流程：
+  0. 启发式解析拿不到题名和标识符时，可选地交给 LLM 从原文提取字段；提取的字段必须
+     出现在原文中，这样的条目结论最多到"未能核实"；
   1. 有标识符就先按标识符精确查询（DOI → Crossref/OpenAlex，arXiv ID → arXiv）；
   2. 按语言选数据源，用标题检索；
   3. 没找到可信匹配时改写检索式重查（去副标题、加第一作者）；
   4. 收集到的证据交给 verdict.decide() 做确定性判定；
-  5. 标题相近但不确定时，可选地交给 LLM 裁决（只能在"已核实/元数据不一致"之间调整）。
+  5. 标题相近但不确定时，可选地请 LLM 判断是否同一文献；判断只写进依据，不改变结论。
 
 Agent 的自主决策点（开题方案第 6 节）：选哪些数据源、何时改写检索式、何时停止。
 TODO(agent): 回退到网页检索找出版证据（需要另行设计白名单，暂不做）。
@@ -15,11 +17,11 @@ from __future__ import annotations
 
 import re
 from concurrent.futures import ThreadPoolExecutor
-from typing import Iterable, List, Optional
+from typing import Any, Callable, Iterable, List, Optional, Tuple
 
-from .llm import LLM, NullLLM
+from .llm import LLM, LLMError, NullLLM
 from .matching import SAME_TITLE, compare
-from .models import AttemptStatus, CheckResult, Reference, SourceAttempt, Status
+from .models import AttemptStatus, CheckResult, LLMUse, Reference, SourceAttempt, Status
 from .net import EgressDenied, SafeClient
 from .sources import Source, SourceError, default_sources
 from .verdict import Evidence, best_match, decide
@@ -61,11 +63,16 @@ class Checker:
 
     # ---- 单条核查 ----
     def check(self, ref: Reference) -> CheckResult:
-        if not ref.title and not ref.has_identifier:
-            parsed = self.llm.extract(ref.raw)
-            if parsed:
+        uses: List[LLMUse] = []
+        from_llm = False
+        if not ref.title and not ref.has_identifier and self._llm_on:
+            ok, parsed = self._call_llm("extract", uses, self.llm.extract, ref.raw)
+            if ok and parsed is not None:
                 parsed.raw, parsed.key = ref.raw, ref.key
-                ref = parsed
+                ref, from_llm = parsed, True
+                uses.append(LLMUse("extract", self._llm_model, "parsed"))
+            elif ok:
+                uses.append(LLMUse("extract", self._llm_model, "no_result"))
 
         ev = Evidence()
         self._resolve_identifiers(ref, ev)
@@ -78,7 +85,11 @@ class Checker:
                 break  # 已有可信匹配，不再改写检索式
 
         result = decide(ref, ev)
-        return self._llm_adjudicate(ref, result)
+        if from_llm:
+            _cap_llm_parsed(result)
+        self._llm_adjudicate(ref, result, uses)
+        result.llm = uses
+        return result
 
     def check_all(self, refs: Iterable[Reference]) -> List[CheckResult]:
         refs = list(refs)
@@ -132,19 +143,53 @@ class Checker:
         status = AttemptStatus.HIT if hits else AttemptStatus.MISS
         ev.attempts.append(SourceAttempt(src.name, "search", query, status, f"{len(hits)} 条候选"))
 
-    def _llm_adjudicate(self, ref: Reference, result: CheckResult) -> CheckResult:
-        # LLM 只能在"已核实 / 元数据不一致"之间调整，这里用代码限死
+    def _llm_adjudicate(self, ref: Reference, result: CheckResult, uses: List[LLMUse]) -> None:
+        # LLM 的裁决只写进判定依据，不改变结论，这里用代码限死
+        if not self._llm_on or not ref.title:
+            return
         if result.status != Status.METADATA_MISMATCH or result.best is None:
-            return result
+            return
         sim, _ = compare(ref, result.best)
         if sim >= SAME_TITLE:
-            return result  # 不一致来自其他字段，LLM 不改
-        verdict = self.llm.same_work(ref, result.best)
+            return  # 不一致来自其他字段，LLM 不参与
+        ok, verdict = self._call_llm("same_work", uses, self.llm.same_work, ref, result.best)
+        if not ok:
+            return
         if verdict is False:
             result.reasons.append("LLM 认为相近记录并非同一文献，请人工确认")
+            uses.append(LLMUse("same_work", self._llm_model, "different"))
         elif verdict is True:
             result.reasons.append("LLM 认为是同一文献，标题写法有出入")
-        return result
+            uses.append(LLMUse("same_work", self._llm_model, "same"))
+        else:
+            uses.append(LLMUse("same_work", self._llm_model, "unsure"))
+
+    # ---- LLM ----
+    @property
+    def _llm_on(self) -> bool:
+        return not isinstance(self.llm, NullLLM)
+
+    @property
+    def _llm_model(self) -> str:
+        return getattr(self.llm, "model", "") or type(self.llm).__name__
+
+    def _call_llm(self, task: str, uses: List[LLMUse], fn: Callable[..., Any], *args: Any) -> Tuple[bool, Any]:
+        """调用 LLM。失败只记一笔，不影响结论；返回（是否拿到结果，结果）。"""
+        try:
+            return True, fn(*args)
+        except EgressDenied as e:
+            uses.append(LLMUse(task, self._llm_model, "skipped", f"请求未通过出网检查：{e}"))
+        except LLMError as e:
+            uses.append(LLMUse(task, self._llm_model, "error", str(e)))
+        return False, None
+
+
+def _cap_llm_parsed(result: CheckResult) -> None:
+    """字段由 LLM 提取的条目不判"疑似虚构"：LLM 可能把字段放错位置，不能让它促成这项结论。"""
+    if result.status == Status.SUSPECTED_FABRICATED:
+        result.status = Status.UNVERIFIED
+        result.best, result.title_similarity, result.diffs = None, None, []
+        result.reasons.append("条目字段由 LLM 从原文提取，按约定不判为疑似虚构，请人工核对")
 
 
 def _add_unique(xs: List[str], x: str) -> None:

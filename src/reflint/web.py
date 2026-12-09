@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import html
+import logging
+import os
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 from urllib.parse import parse_qs
 
 from fastapi import FastAPI, HTTPException, Request
@@ -13,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
 from .agent import Checker
+from .llm import LLMConfigError, from_env as llm_from_env
 from .models import CheckResult, Reference, Status
 from .parsing import parse_text
 from .report import USAGE_NOTICE, summarize, to_json, to_markdown
@@ -21,7 +24,10 @@ MAX_INPUT_CHARS = 100_000
 MAX_REFS = 200
 STATIC = Path(__file__).with_name("static")
 INPUT_FORMATS = {"text/plain": "auto", "text/x-bibtex": "bibtex"}
+# 部署者设置 REFLINT_LLM=anthropic 才启用 LLM 辅助，默认不启用
+LLM_BACKENDS = {"anthropic", "claude"}
 
+logger = logging.getLogger(__name__)
 app = FastAPI(title="reflint")
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
@@ -76,12 +82,40 @@ async def _read_references(request: Request) -> List[Reference]:
     return await run_in_threadpool(_parse, text, INPUT_FORMATS[content_type])
 
 
-def _check(refs: List[Reference]) -> List[CheckResult]:
-    checker = Checker()
+def _make_llm():
+    choice = os.environ.get("REFLINT_LLM", "").strip().lower()
+    if not choice:
+        return None
+    if choice not in LLM_BACKENDS:
+        raise HTTPException(503, "服务端 LLM 配置有误：REFLINT_LLM 只支持 anthropic。")
+    try:
+        return llm_from_env()
+    except LLMConfigError as exc:
+        # 原因里可能有服务器上的路径，只写进服务端日志
+        logger.warning("LLM 配置不完整：%s", exc)
+        raise HTTPException(503, "服务端 LLM 配置不完整，请联系部署者查看服务日志。") from exc
+
+
+def _llm_disclosure() -> Optional[dict]:
+    """预览时告诉用户：确认核查后，哪些条目会发给哪个模型服务。"""
+    llm = _make_llm()
+    if llm is None:
+        return None
+    try:
+        return {"host": llm.host, "model": llm.model}
+    finally:
+        llm.close()
+
+
+def _check(refs: List[Reference], allow_llm: bool = True) -> List[CheckResult]:
+    llm = _make_llm() if allow_llm else None
+    checker = Checker(llm=llm) if llm is not None else Checker()
     try:
         return checker.check_all(refs)
     finally:
         checker.close()
+        if llm is not None:
+            llm.close()
 
 
 @app.post("/api/preview")
@@ -96,7 +130,8 @@ async def preview(request: Request):
                 "arxiv_id": ref.arxiv_id,
             }
             for ref in refs
-        ]
+        ],
+        "llm": await run_in_threadpool(_llm_disclosure),
     }
 
 
@@ -130,5 +165,6 @@ async def check(request: Request):
     if "text" not in fields:
         raise HTTPException(422, "缺少参考文献文本。")
     refs = await run_in_threadpool(_parse, fields["text"][0])
-    results = await run_in_threadpool(_check, refs)
+    # 这个入口没有预览步骤，无法事先告知用户条目会发给模型服务，所以不用 LLM
+    results = await run_in_threadpool(_check, refs, False)
     return HTMLResponse("<pre>" + html.escape(to_markdown(results)) + "</pre>")
