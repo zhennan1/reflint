@@ -53,7 +53,16 @@ Web 单次最多处理 200 条、100,000 字符。应用在内存中读取上传
 
 每次请求只含一条参考文献（不超过 2,000 字符），同一文献判断时另附对应的数据库记录。报告在每条结果下写明 LLM 参与了哪一步、用的哪个模型。
 
-需要 Python 3.10 或更新版本。本机使用时用浏览器登录 Anthropic Console（`ant` 的安装方法见 [CLI 文档](https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart)），也可以改用 API key：
+支持两种接口，用环境变量 `REFLINT_LLM` 选择：
+
+- `anthropic`（默认）：Anthropic Messages API，接 Claude 或兼容 Messages API 的服务。需要 Python 3.10 或更新版本，以及 `uv sync --extra llm`。
+- `openai`：OpenAI 兼容的 Chat Completions 接口。DeepSeek、通义千问、Kimi、智谱 BigModel、OpenAI，以及 Ollama、vLLM 等本机服务都提供这个接口。不需要额外依赖。
+
+CLI 加 `--llm` 启用；Web 端设置了 `REFLINT_LLM` 即启用，预览页会写明条目将发往的服务和模型。
+
+### Claude
+
+本机使用时用浏览器登录 Anthropic Console（`ant` 的安装方法见 [CLI 文档](https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart)），也可以改用 API key：
 
 ```bash
 uv sync --extra llm
@@ -63,14 +72,27 @@ uv run reflint check refs.bib --llm
 
 用量计入登录时选择的 Console 组织。同一台机器上用 Claude Code 时，如果它提示自己的 `/login` 即将过期或已失效，先运行 `/login`；否则 Claude Code 可能不经确认改用这次登录，此后的对话会发往该 Console 组织并计费。
 
-Web 端设置 `REFLINT_LLM=anthropic` 启用，预览页会写明条目将发往的服务和模型。部署到服务器时使用存放在部署平台密钥管理中的 API key，不要复制本机的登录文件。
+部署到服务器时使用存放在部署平台密钥管理中的 API key，不要复制本机的登录文件。
 
-| 环境变量 | 作用 |
-|---|---|
-| `REFLINT_LLM` | Web 端开关，设为 `anthropic` 启用 |
-| `REFLINT_LLM_MODEL` | 模型，默认 `claude-opus-5-5` |
-| `REFLINT_LLM_API_KEY` | 只给 reflint 用的 API key，只发往 Anthropic 官方接口。不设时按 Anthropic SDK 的默认顺序取凭据和服务地址（`ANTHROPIC_API_KEY`、`ANTHROPIC_BASE_URL`、`ant auth login` 的登录信息等） |
-| `REFLINT_LLM_BASE_URL` | 改用兼容 Messages API 的其他服务，需同时设置 `REFLINT_LLM_API_KEY` 和 `REFLINT_LLM_MODEL` |
+### 其他模型服务
+
+```bash
+export REFLINT_LLM=openai
+export REFLINT_LLM_BASE_URL=https://open.bigmodel.cn/api/paas/v4   # 写到 /chat/completions 的上一级
+export REFLINT_LLM_MODEL=glm-5.3
+export REFLINT_LLM_API_KEY=<API key>
+uv run reflint check refs.bib --llm
+```
+
+本机服务（`localhost`、`127.0.0.1`）可以用 http，也可以不设 API key，例如 Ollama 用 `REFLINT_LLM_BASE_URL=http://localhost:11434/v1`。这样 LLM 请求不会离开本机。
+
+提供 Anthropic 兼容接口的服务也可以用 `REFLINT_LLM=anthropic`，例如 BigModel 的 `https://open.bigmodel.cn/api/anthropic`。
+
+| 环境变量 | `anthropic` | `openai` |
+|---|---|---|
+| `REFLINT_LLM_MODEL` | 默认 `claude-opus-5-5` | 必填 |
+| `REFLINT_LLM_API_KEY` | 只发往 Anthropic 官方接口。不设时按 Anthropic SDK 的默认顺序取凭据和服务地址（`ANTHROPIC_API_KEY`、`ANTHROPIC_BASE_URL`、`ant auth login` 的登录信息等） | 远程服务必填，本机服务可以不设。不读 `OPENAI_API_KEY` |
+| `REFLINT_LLM_BASE_URL` | 改用兼容服务，需同时设置 API key 和模型 | 必填 |
 
 ## 流程
 
@@ -93,14 +115,14 @@ Web 端设置 `REFLINT_LLM=anthropic` 启用，预览页会写明条目将发往
 | 单次请求长度有上限，防止把稿件正文发出去 | `net.py` | `tests/test_net.py` |
 | 查不到或查询失败不能判为"疑似虚构" | `verdict.py` | `tests/test_verdict.py` |
 | LLM 只收到单条参考文献；提取的字段必须出现在原文中；LLM 不能产生"疑似虚构" | `llm.py`、`agent.py` | `tests/test_llm.py` |
-| 模型服务只访问配置的一个 https 地址，只 POST Messages 接口，不跟随重定向，请求体有上限 | `net.py`、`llm_anthropic.py` | `tests/test_llm.py` |
+| 模型服务只访问配置的一个地址（https；本机服务可用 http），只 POST 到对应接口，不跟随重定向，请求体有上限 | `net.py`、`llm_anthropic.py`、`llm_chat.py` | `tests/test_llm.py` |
 | 报告带用途声明；不提供"一键替换成真文献" | `report.py` | `tests/test_matching_report.py` |
 | Web 输入在内存中处理，预览不触发数据库查询 | `web.py` | `tests/test_web.py` |
 
 ## 开发
 
 ```bash
-uv run --extra web --extra llm pytest  # 单元测试与 Web 接口测试，不联网；Python 3.9 上跳过 LLM 后端的测试
+uv run --extra web --extra llm pytest  # 单元测试与 Web 接口测试，不联网；Python 3.9 上跳过 Anthropic 后端的测试
 uv run python eval/run_eval.py         # 评测，会联网查询
 ```
 
@@ -117,7 +139,7 @@ src/reflint/
   matching.py    字段比对
   verdict.py     四态判定
   agent.py       核查流程编排
-  llm.py         LLM 接口与约束（默认不调用模型）；后端在 llm_anthropic.py
+  llm.py         LLM 接口与约束（默认不调用模型）；提示词在 llm_tasks.py，后端在 llm_anthropic.py、llm_chat.py
   report.py      Markdown / JSON 报告
   cli.py         命令行
   web.py         Web 界面

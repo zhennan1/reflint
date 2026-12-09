@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
 from .agent import Checker
-from .llm import LLMConfigError, from_env as llm_from_env
+from .llm import BACKENDS as LLM_BACKENDS, LLMConfigError, from_env as llm_from_env
 from .models import CheckResult, Reference, Status
 from .parsing import parse_text
 from .report import USAGE_NOTICE, summarize, to_json, to_markdown
@@ -24,8 +24,7 @@ MAX_INPUT_CHARS = 100_000
 MAX_REFS = 200
 STATIC = Path(__file__).with_name("static")
 INPUT_FORMATS = {"text/plain": "auto", "text/x-bibtex": "bibtex"}
-# 部署者设置 REFLINT_LLM=anthropic 才启用 LLM 辅助，默认不启用
-LLM_BACKENDS = {"anthropic", "claude"}
+# 部署者设置 REFLINT_LLM=anthropic 或 openai 才启用 LLM 辅助，默认不启用
 
 logger = logging.getLogger(__name__)
 app = FastAPI(title="reflint")
@@ -87,7 +86,7 @@ def _make_llm():
     if not choice:
         return None
     if choice not in LLM_BACKENDS:
-        raise HTTPException(503, "服务端 LLM 配置有误：REFLINT_LLM 只支持 anthropic。")
+        raise HTTPException(503, "服务端 LLM 配置有误：REFLINT_LLM 只支持 anthropic 或 openai。")
     try:
         return llm_from_env()
     except LLMConfigError as exc:

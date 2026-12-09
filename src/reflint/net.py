@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import threading
 import time
@@ -112,27 +113,40 @@ class SafeClient:
 LLM_MAX_BODY_BYTES = 32_000
 
 
+def is_loopback(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 class LLMEgressGuard:
     """模型服务的出网检查。LLM 后端把它挂在 HTTP 客户端上，经这个客户端发出的每个请求都要过一遍。
 
     SafeClient 只有 GET，用于学术数据库；模型服务需要 POST，所以单独限制：
-    1. 只能访问配置的那一个模型服务，只允许 https；
-    2. 只允许 POST 到 Messages 接口；
+    1. 只能访问配置的那一个模型服务；只允许 https，本机服务（数据不出本机）可以用 http；
+    2. 只允许 POST 到配置的接口路径（Messages API 为 /v1/messages，Chat Completions 为 /chat/completions）；
     3. 请求体不超过 LLM_MAX_BODY_BYTES。
     """
 
-    def __init__(self, base_url: str) -> None:
+    def __init__(self, base_url: str, endpoint: str = "/v1/messages") -> None:
         parts = urlsplit(base_url)
-        if parts.scheme != "https" or not parts.hostname:
-            raise EgressDenied(f"模型服务地址必须是 https：{base_url}")
+        if not parts.hostname:
+            raise EgressDenied(f"模型服务地址无效：{base_url}")
         self.host = parts.hostname
         self.port = parts.port
-        self.path = parts.path.rstrip("/") + "/v1/messages"
+        self.loopback = is_loopback(self.host)
+        if not (parts.scheme == "https" or (parts.scheme == "http" and self.loopback)):
+            raise EgressDenied(f"模型服务地址必须是 https（本机服务可以用 http）：{base_url}")
+        self.scheme = parts.scheme
+        self.path = parts.path.rstrip("/") + endpoint
 
     def check(self, method: str, url: str, body: bytes) -> None:
         parts = urlsplit(url)
-        if parts.scheme != "https":
-            raise EgressDenied(f"只允许 https：{url}")
+        if parts.scheme != self.scheme:
+            raise EgressDenied(f"协议与配置的模型服务不一致：{url}")
         if (parts.hostname, parts.port) != (self.host, self.port):
             raise EgressDenied(f"域名不是配置的模型服务：{parts.hostname}")
         if method.upper() != "POST" or parts.path != self.path:

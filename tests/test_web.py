@@ -146,6 +146,16 @@ def test_preview_discloses_llm_service(http, monkeypatch):
     assert response.json()["llm"] == {"host": "api.anthropic.com", "model": "claude-opus-5-5"}
 
 
+def test_preview_discloses_chat_completions_service(http, monkeypatch):
+    monkeypatch.setenv("REFLINT_LLM", "openai")
+    monkeypatch.setenv("REFLINT_LLM_BASE_URL", "https://llm.example.cn/v1")
+    monkeypatch.setenv("REFLINT_LLM_API_KEY", "sk-test")
+    monkeypatch.setenv("REFLINT_LLM_MODEL", "compat-model")
+    response = http.post("/api/preview", content=BIB, headers=HEADERS)
+    assert response.status_code == 200
+    assert response.json()["llm"] == {"host": "llm.example.cn", "model": "compat-model"}
+
+
 @pytest.mark.parametrize("route", ["/api/preview", "/api/check"])
 def test_llm_misconfiguration_fails_before_any_query(http, monkeypatch, route):
     monkeypatch.setattr(web, "Checker", lambda **_: pytest.fail("LLM 配置有误时不应开始核查"))

@@ -8,11 +8,15 @@
     提取的条目，结论最多到"未能核实"（agent.py）；
   - 默认使用 NullLLM，不调用任何模型，整个流水线可以离线跑通。
 
-后端在 llm_anthropic.py（Anthropic Messages API），用 from_env() 按环境变量创建。
+后端用 from_env() 按环境变量 REFLINT_LLM 创建：
+  anthropic（默认）  Anthropic Messages API，见 llm_anthropic.py
+  openai             OpenAI 兼容的 Chat Completions 接口，见 llm_chat.py
+两个后端共用 llm_tasks.py 里的提示词和任务逻辑。
 """
 
 from __future__ import annotations
 
+import os
 import re
 from typing import Any, List, Mapping, Optional, Protocol
 
@@ -22,6 +26,10 @@ from .parsing.common import CJK_RE, detect_lang, find_arxiv, find_doi
 
 # 单条参考文献很少超过 1000 字符；超过上限的输入不发给模型
 MAX_REFERENCE_CHARS = 2000
+# REFLINT_LLM 的取值 → 后端
+BACKENDS = {"anthropic": "anthropic", "claude": "anthropic", "openai": "openai", "chat": "openai"}
+# "et al." 和"等"不是作者姓名，留着会被比对当成姓（规则解析同样会去掉）
+ET_AL = re.compile(r"[\s,，]*(?:\bet\.?\s*al\b\.?|等人?)\s*$", re.I)
 
 
 class LLMError(RuntimeError):
@@ -53,11 +61,23 @@ class NullLLM:
 
 
 def from_env(env: Optional[Mapping[str, str]] = None) -> LLM:
-    """按环境变量创建 LLM 后端，变量说明见 llm_anthropic.py。"""
+    """按环境变量创建 LLM 后端，各后端的变量说明见 llm_anthropic.py、llm_chat.py。"""
+    env = os.environ if env is None else env
+    name = (env.get("REFLINT_LLM") or "anthropic").strip().lower()
+    backend = BACKENDS.get(name)
+    if backend is None:
+        raise LLMConfigError(f"REFLINT_LLM 只支持 anthropic 或 openai，当前为 {name}")
+    if backend == "openai":
+        from .llm_chat import ChatCompletionsLLM
+
+        return ChatCompletionsLLM.from_env(env)
     try:
         from .llm_anthropic import AnthropicLLM
     except ImportError as e:
-        raise LLMConfigError("LLM 后端需要 Python 3.10+ 和可选依赖：uv sync --extra llm") from e
+        raise LLMConfigError(
+            "Anthropic 后端需要 Python 3.10+ 和可选依赖：uv sync --extra llm；"
+            "也可以设置 REFLINT_LLM=openai，改用 Chat Completions 接口"
+        ) from e
     return AnthropicLLM.from_env(env)
 
 
@@ -73,7 +93,8 @@ def ground_extraction(raw: str, data: Mapping[str, Any]) -> Optional[Reference]:
 
     title = _grounded_text(data.get("title"), raw_norm, min_chars=4)
     venue = _grounded_text(data.get("venue"), raw_norm, min_chars=2)
-    authors = [a for a in _strings(data.get("authors"))[:50] if _grounded_name(a, raw_norm)]
+    names = (ET_AL.sub("", a).strip() for a in _strings(data.get("authors"))[:50])
+    authors = [a for a in names if a and _grounded_name(a, raw_norm)]
     year = data.get("year")
     # 模型按约定用 0 表示没有年份；"0" 在原文里几乎总能找到，先排除
     if isinstance(year, bool) or not isinstance(year, int) or not 1000 <= year <= 2100 or str(year) not in raw:

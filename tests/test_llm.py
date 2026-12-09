@@ -1,13 +1,17 @@
 """LLM 后端的约束：只发单条参考文献、字段必须出自原文、不能产生"疑似虚构"。全部离线。"""
 
 import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import List
 
+import httpx
 import pytest
 
 from reflint.agent import Checker
 from reflint.cli import main
-from reflint.llm import MAX_REFERENCE_CHARS, LLMConfigError, LLMError, ground_extraction
+from reflint.llm import MAX_REFERENCE_CHARS, LLMConfigError, LLMError, from_env, ground_extraction
+from reflint.llm_chat import ChatCompletionsLLM
 from reflint.models import Reference, Status
 from reflint.net import LLM_MAX_BODY_BYTES, EgressDenied, LLMEgressGuard
 from reflint.report import to_markdown
@@ -81,6 +85,16 @@ def test_extraction_keeps_only_fields_found_in_raw():
     assert ref.year == 2017 and ref.venue == "NeurIPS"
     assert ref.doi == "10.5555/3295222.3295349"  # 原文的 DOI 断成两段，去掉空白后能对上
     assert ref.arxiv_id is None  # 原文没有 arXiv ID
+
+
+def test_extraction_drops_et_al_from_authors():
+    # 兼容服务的模型会把 "Vaswani et al." 当成一个作者，比对时姓会被取成 "al"
+    raw = "Attention is all you need (Vaswani et al., NeurIPS 2017)"
+    data = {"title": "Attention is all you need", "authors": ["Vaswani et al.", "et al."]}
+    assert ground_extraction(raw, data).authors == ["Vaswani"]
+    raw = "何恺明，张祥雨等. 用于图像识别的深度残差学习. 2016."
+    data = {"title": "用于图像识别的深度残差学习", "authors": ["何恺明", "张祥雨等"]}
+    assert ground_extraction(raw, data).authors == ["何恺明", "张祥雨"]
 
 
 def test_extraction_rejects_invented_fields_and_non_references():
@@ -177,6 +191,16 @@ def test_llm_egress_guard():
     with pytest.raises(EgressDenied):
         LLMEgressGuard("http://api.anthropic.com")
     assert LLMEgressGuard("https://llm.example.cn/api/anthropic/").path == "/api/anthropic/v1/messages"
+
+    # 本机服务的数据不出本机，可以用 http；远程服务不行
+    local = LLMEgressGuard("http://localhost:11434/v1", "/chat/completions")
+    assert local.loopback and local.path == "/v1/chat/completions"
+    local.check("POST", "http://localhost:11434/v1/chat/completions", b"{}")
+    with pytest.raises(EgressDenied):
+        local.check("POST", "http://localhost:8080/v1/chat/completions", b"{}")
+    with pytest.raises(EgressDenied):
+        LLMEgressGuard("http://llm.example.cn/v1", "/chat/completions")
+    assert LLMEgressGuard("http://[::1]:8000", "/chat/completions").loopback
 
 
 def test_cli_llm_without_credentials_exits_before_checking(clean_env, tmp_path, capsys):
@@ -336,3 +360,183 @@ def test_anthropic_config_from_env(clean_env, monkeypatch, tmp_path):
     llm = from_env({})  # 不设 REFLINT_LLM_API_KEY 时，按 SDK 默认方式取凭据和地址
     assert (llm.host, llm.model) == ("gateway.example.com", "claude-opus-5-5")
     llm.close()
+
+
+# ---- Chat Completions 后端：只依赖 httpx，Python 3.9 上也会运行 ----
+
+
+def chat_response(content, finish_reason="stop", **message):
+    return {
+        "id": "chatcmpl-test",
+        "object": "chat.completion",
+        "model": "compat-model",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": content, **message},
+                "finish_reason": finish_reason,
+            }
+        ],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+    }
+
+
+@pytest.fixture
+def chat():
+    sent = []
+    created = []
+
+    def make(*replies, base_url="https://llm.example.cn/v1", api_key="sk-test", **options):
+        queue = list(replies)
+
+        def handler(request):
+            sent.append(request)
+            return queue.pop(0)
+
+        options.setdefault("max_retries", 0)
+        llm = ChatCompletionsLLM(
+            "compat-model", base_url, api_key, transport=httpx.MockTransport(handler), retry_delay=0, **options
+        )
+        created.append(llm)
+        return llm
+
+    make.sent = sent
+    yield make
+    for llm in created:
+        llm.close()
+
+
+def test_chat_extract_request(chat):
+    # 兼容服务常把 JSON 包在代码块里；本地推理模型还会先输出 <think> 思考过程
+    content = (
+        '<think>先判断是不是参考文献 {"is_reference": false}</think>\n```json\n'
+        '{"is_reference": true, "title": "Attention is all you need", "authors": ["A. Vaswani"], '
+        '"year": 2017, "venue": "NeurIPS", "doi": "10.9999/invented", "arxiv_id": ""}\n```'
+    )
+    raw = "A. Vaswani — Attention is all you need — NeurIPS 2017"
+    ref = chat(httpx.Response(200, json=chat_response(content))).extract(raw)
+    assert (ref.title, ref.authors, ref.year, ref.venue, ref.doi) == (
+        "Attention is all you need", ["A. Vaswani"], 2017, "NeurIPS", None,
+    )
+
+    (request,) = chat.sent
+    assert request.method == "POST"
+    assert str(request.url) == "https://llm.example.cn/v1/chat/completions"
+    assert request.headers["authorization"] == "Bearer sk-test"
+    body = json.loads(request.content)
+    assert set(body) == {"model", "messages"}  # 不发各家支持不一的参数
+    assert body["model"] == "compat-model"
+    assert [m["role"] for m in body["messages"]] == ["system", "user"]
+    # 模型只收到这一条参考文献
+    assert body["messages"][1]["content"] == f"<reference>\n{raw}\n</reference>"
+
+
+@pytest.mark.parametrize("verdict,expected", [("same", True), ("different", False), ("unsure", None)])
+def test_chat_same_work(chat, verdict, expected):
+    llm = chat(httpx.Response(200, json=chat_response(json.dumps({"verdict": verdict}))))
+    assert llm.same_work(Reference(raw="r", title="Attention is all you need"), ATTENTION) is expected
+    assert ATTENTION.title in json.loads(chat.sent[0].content)["messages"][1]["content"]
+
+
+@pytest.mark.parametrize(
+    "reply,message",
+    [
+        (httpx.Response(401, json={"error": {"message": "bad key"}}), "认证失败"),
+        (httpx.Response(404, json={"error": {"message": "no such model"}}), "找不到"),
+        (httpx.Response(400, json={"error": {"message": "bad request"}}), "HTTP 400"),
+        (httpx.Response(200, json=chat_response("", finish_reason="length")), "长度上限"),
+        (httpx.Response(200, json=chat_response(None, finish_reason="content_filter")), "拒绝"),
+        (httpx.Response(200, json=chat_response(None, refusal="I can't help with that")), "拒绝"),
+        (httpx.Response(200, json=chat_response("not json")), "JSON"),
+        (httpx.Response(200, json={"error": {"message": "余额不足"}}), "无法解析"),
+        (httpx.Response(200, text="<html>gateway</html>"), "无法解析"),
+        (httpx.Response(307, headers={"location": "https://evil.example.com/v1/chat/completions"}), "HTTP 307"),
+    ],
+)
+def test_chat_failures_raise_llm_error(chat, reply, message):
+    with pytest.raises(LLMError, match=message):
+        chat(reply).extract("A. Vaswani. Attention is all you need. 2017.")
+    assert [r.url.host for r in chat.sent] == ["llm.example.cn"]  # 不重试，不跟随重定向
+
+
+def test_chat_retries_transient_errors(chat):
+    ok = httpx.Response(200, json=chat_response('{"verdict": "same"}'))
+    llm = chat(httpx.Response(503), httpx.Response(429), ok, max_retries=2)
+    assert llm.same_work(Reference(raw="r", title="t"), ATTENTION) is True
+    assert len(chat.sent) == 3
+    with pytest.raises(LLMError, match="限流"):
+        chat(httpx.Response(429), httpx.Response(429), max_retries=1).same_work(Reference(raw="r", title="t"), ATTENTION)
+    assert len(chat.sent) == 5
+    # 请求本身有误（400）时重试没有意义
+    with pytest.raises(LLMError, match="HTTP 400"):
+        chat(httpx.Response(400), max_retries=2).same_work(Reference(raw="r", title="t"), ATTENTION)
+    assert len(chat.sent) == 6
+
+
+def test_chat_does_not_send_oversized_requests(chat, monkeypatch):
+    llm = chat(httpx.Response(500))
+    with pytest.raises(EgressDenied):
+        llm.extract("长" * (MAX_REFERENCE_CHARS + 1))
+    # 挂在 HTTP 客户端上的检查对每个实际请求生效
+    monkeypatch.setattr("reflint.net.LLM_MAX_BODY_BYTES", 10)
+    with pytest.raises(EgressDenied):
+        llm.extract("A short reference")
+    assert chat.sent == []
+
+
+def test_chat_config_from_env():
+    with pytest.raises(LLMConfigError, match="REFLINT_LLM 只支持"):
+        from_env({"REFLINT_LLM": "gemini"})
+    remote = {"REFLINT_LLM": "openai", "REFLINT_LLM_BASE_URL": "https://llm.example.cn/v1"}
+    for env in (
+        {"REFLINT_LLM": "openai"},  # 没有地址
+        {**remote, "REFLINT_LLM_API_KEY": "k"},  # 没有模型
+        {**remote, "REFLINT_LLM_MODEL": "m", "OPENAI_API_KEY": "sk-other"},  # 不读其他工具的 key
+        {**remote, "REFLINT_LLM_BASE_URL": "http://llm.example.cn/v1", "REFLINT_LLM_API_KEY": "k", "REFLINT_LLM_MODEL": "m"},
+    ):
+        with pytest.raises(LLMConfigError):
+            from_env(env)
+
+    llm = from_env({**remote, "REFLINT_LLM_API_KEY": "k", "REFLINT_LLM_MODEL": "m"})
+    assert (type(llm), llm.host, llm.model) == (ChatCompletionsLLM, "llm.example.cn", "m")
+    llm.close()
+    llm = from_env({"REFLINT_LLM": "chat", "REFLINT_LLM_BASE_URL": "http://localhost:11434/v1", "REFLINT_LLM_MODEL": "m"})
+    assert llm.host == "localhost"  # 本机服务可以不设 key
+    llm.close()
+
+
+def test_chat_local_service_over_http_skips_proxy(monkeypatch):
+    # 本机起一个假的 Chat Completions 服务，代理指向不存在的地址：请求应直接到达本机
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            seen.append((self.path, self.headers.get("Authorization"), json.loads(body)))
+            payload = json.dumps(chat_response('{"verdict": "different"}')).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):
+            pass
+
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.setenv(name, "http://127.0.0.1:9")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        llm = ChatCompletionsLLM("local-model", f"http://127.0.0.1:{server.server_port}/v1", max_retries=0)
+        try:
+            assert llm.same_work(Reference(raw="r", title="t"), ATTENTION) is False
+        finally:
+            llm.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+    ((path, auth, body),) = seen
+    assert (path, auth, body["model"]) == ("/v1/chat/completions", None, "local-model")
