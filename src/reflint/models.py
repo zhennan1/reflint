@@ -57,6 +57,7 @@ class Candidate:
     doi: Optional[str] = None
     url: Optional[str] = None
     record_id: Optional[str] = None
+    other_titles: List[str] = field(default_factory=list)  # 同一记录的其他语种题名
 
 
 class Severity(str, Enum):
@@ -77,6 +78,7 @@ class AttemptStatus(str, Enum):
     HIT = "hit"
     MISS = "miss"
     NOT_FOUND = "not_found"  # 标识符查询返回"不存在"（权威否定）
+    REGISTERED = "registered"  # 标识符已注册，但来源不提供题名等元数据
     ERROR = "error"
     SKIPPED = "skipped"
 
