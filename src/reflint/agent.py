@@ -20,7 +20,7 @@ from typing import Iterable, List, Optional
 from .llm import LLM, NullLLM
 from .matching import SAME_TITLE, compare
 from .models import AttemptStatus, CheckResult, Reference, SourceAttempt, Status
-from .net import SafeClient
+from .net import EgressDenied, SafeClient
 from .sources import Source, SourceError, default_sources
 from .verdict import Evidence, best_match, decide
 
@@ -29,7 +29,7 @@ def query_variants(ref: Reference) -> List[str]:
     """检索式列表，按顺序尝试。"""
     title = (ref.title or "").strip()
     if not title:
-        return [ref.raw[:200]]
+        return []
     variants = [title]
     main = re.split(r"[:：]\s", title, maxsplit=1)[0]
     if main != title and len(main) > 10:
@@ -98,6 +98,9 @@ class Checker:
                 action = f"resolve_{kind}"
                 try:
                     res = getattr(src, action)(value)
+                except EgressDenied:
+                    ev.attempts.append(SourceAttempt(src.name, action, value, AttemptStatus.SKIPPED, "请求未通过出网检查"))
+                    continue
                 except SourceError as e:
                     ev.attempts.append(SourceAttempt(src.name, action, value, AttemptStatus.ERROR, str(e)))
                     _add_unique(ev.sources_failed, src.name)
@@ -116,6 +119,9 @@ class Checker:
         try:
             hits = src.search(ref, query)
         except NotImplementedError:
+            return
+        except EgressDenied:
+            ev.attempts.append(SourceAttempt(src.name, "search", query, AttemptStatus.SKIPPED, "请求未通过出网检查"))
             return
         except SourceError as e:
             ev.attempts.append(SourceAttempt(src.name, "search", query, AttemptStatus.ERROR, str(e)))

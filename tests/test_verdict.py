@@ -2,6 +2,7 @@
 
 from reflint.agent import Checker
 from reflint.models import Reference, Status
+from reflint.sources import SourceError
 
 from conftest import ATTENTION, OTHER, FakeSource
 
@@ -69,3 +70,19 @@ def test_query_rewrite_drops_subtitle():
     Checker(sources=[src]).check(ref)
     assert src.queries[0] == ref.title
     assert "Main Title Long Enough" in src.queries
+
+
+def test_identifier_negative_with_failed_title_search_is_unverified():
+    class SearchFailure(FakeSource):
+        def search(self, ref, query, limit=5):
+            raise SourceError("unavailable")
+
+    ref = Reference(raw="", title="Some Paper", doi="10.1234/xyz")
+    assert Checker(sources=[SearchFailure()]).check(ref).status == Status.UNVERIFIED
+
+
+def test_missing_title_does_not_send_raw_input():
+    source = FakeSource()
+    ref = Reference(raw="This is unparsed input containing private prose.")
+    assert Checker(sources=[source]).check(ref).status == Status.UNVERIFIED
+    assert source.queries == []

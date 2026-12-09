@@ -31,12 +31,16 @@ uv run reflint parse refs.bib                      # 只解析不联网，先看
 uv run reflint check refs.bib --format json -o out.json
 ```
 
-Web 界面：
+Web 工作台（Python 3.9 或更新版本）：
 
 ```bash
 uv sync --extra web
 uv run uvicorn reflint.web:app --reload            # 打开 http://127.0.0.1:8000
 ```
+
+在同一页面粘贴参考文献，或上传 UTF-8 的 `.bib`。先预览条数和题名，再确认发起核查。报告支持按四态筛选、展开证据和字段差异，并下载完整 Markdown 或 JSON。可用 [发布演示样例](examples/release-demo.bib) 体验，其中 ResNet 引用的年份特意写错。Web 的 PDF 上传列入后续开发，文本型 PDF 仍可使用 CLI 核查。
+
+Web 单次最多处理 200 条、100,000 字符。应用在内存中读取上传文件，预览阶段不请求外部数据库。确认核查后，从引用中提取题名、作者和标识符，按白名单发出只读查询。请仅提交参考文献列表；报告用于作者自查，不应作为学术不端认定依据。
 
 部署时建议设置 `REFLINT_MAILTO=<联系邮箱>`，Crossref 会把带联系方式的请求分到更稳定的"礼貌池"。
 
@@ -62,12 +66,12 @@ uv run uvicorn reflint.web:app --reload            # 打开 http://127.0.0.1:800
 | 查不到或查询失败不能判为"疑似虚构" | `verdict.py` | `tests/test_verdict.py` |
 | LLM 只收到单条参考文献；LLM 不能产生"疑似虚构" | `agent.py`、`llm.py` | （LLM 后端接入后补测试） |
 | 报告带用途声明；不提供"一键替换成真文献" | `report.py` | `tests/test_matching_report.py` |
-| Web 端输入只在内存中处理，不落盘 | `web.py` | |
+| Web 输入在内存中处理，预览不触发数据库查询 | `web.py` | `tests/test_web.py` |
 
 ## 开发
 
 ```bash
-uv run pytest                  # 单元测试，不联网
+uv run --extra web pytest      # 单元测试与 Web 接口测试，不联网
 uv run python eval/run_eval.py # 评测，会联网查询
 ```
 
@@ -88,6 +92,7 @@ src/reflint/
   report.py      Markdown / JSON 报告
   cli.py         命令行
   web.py         Web 界面
+  static/        Web 工作台 HTML、CSS 和 JavaScript
 tests/           单元测试（用假数据源，不联网）
 eval/            评测脚本与数据
 docs/            调研记录

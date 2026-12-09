@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f5f6f1">
+  <title>溯引 reflint · 参考文献自查</title>
+  <link rel="stylesheet" href="/static/workbench.css">
+  <script src="/static/workbench.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <div class="wrap header-inner">
+      <a class="brand" href="/">溯引 <span>reflint</span></a>
+      <span class="header-note">投稿前自查</span>
+    </div>
+  </header>
+  <main class="wrap">
+    <section class="intro">
+      <h1>参考文献自查</h1>
+      <p>导入参考文献，核对题名、作者、年份和标识符，逐条查看数据库证据。</p>
+    </section>
+    <div class="workspace">
+      <section class="panel" aria-labelledby="input-title">
+        <h2 id="input-title">导入参考文献</h2>
+        <form id="reference-form">
+          <fieldset id="input-controls">
+            <legend class="sr-only">导入方式</legend>
+            <div class="modes">
+              <label><input type="radio" name="mode" value="text" checked> 粘贴文本</label>
+              <label><input type="radio" name="mode" value="bib"> 上传 .bib</label>
+            </div>
+            <div id="text-input">
+              <label class="field-label" for="references">参考文献列表</label>
+              <textarea name="references" id="references" rows="7" maxlength="100000"
+                        autocomplete="off" spellcheck="false" aria-describedby="text-hint"
+                        placeholder="例如：[1] Vaswani et al., “Attention Is All You Need,” 2017."></textarea>
+              <p id="text-hint" class="hint">支持 BibTeX、GB/T 7714、APA 和 IEEE 列表。</p>
+            </div>
+            <div id="file-input" hidden>
+              <label class="field-label" for="file">选择 BibTeX 文件</label>
+              <input type="file" id="file" accept=".bib,text/x-bibtex" aria-describedby="file-hint">
+              <p id="file-hint" class="hint">使用 UTF-8 编码的 .bib 文件。</p>
+            </div>
+            <button class="primary" type="submit">预览条目</button>
+          </fieldset>
+        </form>
+        <p id="activity" class="message" role="status" hidden></p>
+        <p id="error" class="message error" role="alert" tabindex="-1" hidden></p>
+        <noscript><p class="message error">请启用 JavaScript 以使用核查页面。</p></noscript>
+      </section>
+      <aside class="panel guide" aria-labelledby="guide-title">
+        <h2 id="guide-title">核查会发送什么？</h2>
+        <p>请只提交参考文献列表。预览只解析，不查询外部数据库。</p>
+        <p>确认核查后，仅向白名单内的学术数据源发送检索所需的题名、作者或标识符。应用在内存中处理输入。</p>
+        <dl>
+          <div><dt>单次上限</dt><dd>200 条 / 100,000 字符</dd></div>
+          <div><dt>数据源</dt><dd>Crossref · OpenAlex · arXiv</dd></div>
+        </dl>
+      </aside>
+    </div>
+    <section id="preview" class="panel followup" aria-labelledby="preview-title" hidden>
+      <h2 id="preview-title" tabindex="-1">解析预览</h2>
+      <p id="preview-summary" class="hint"></p>
+      <ol id="preview-list" class="preview-list"></ol>
+      <button id="check" type="button" class="primary">确认并核查</button>
+      <p id="check-activity" class="message" role="status" hidden></p>
+      <p id="check-error" class="message error" role="alert" tabindex="-1" hidden></p>
+    </section>
+    <section id="report" class="panel followup" aria-labelledby="report-title" hidden>
+      <div class="section-head">
+        <h2 id="report-title" tabindex="-1">核查报告</h2>
+        <div class="downloads" aria-label="下载完整报告">
+          <button type="button" id="download-md">下载 Markdown</button>
+          <button type="button" id="download-json">下载 JSON</button>
+        </div>
+      </div>
+      <p id="notice" class="notice"></p>
+      <div id="filters" class="filters" role="group" aria-label="按结论筛选"></div>
+      <p id="filter-summary" class="hint" role="status"></p>
+      <div id="results" class="results"></div>
+    </section>
+  </main>
+</body>
+</html>

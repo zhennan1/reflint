@@ -32,6 +32,9 @@ ALLOWED_HOSTS = frozenset(
 
 # 一条参考文献的标题加作者远小于这个长度；超出说明调用方在发不该发的东西。
 MAX_QUERY_CHARS = 600
+ARXIV_HOST = "export.arxiv.org"
+_arxiv_lock = threading.Lock()
+_arxiv_last = 0.0
 
 
 class EgressDenied(RuntimeError):
@@ -55,6 +58,7 @@ class SafeClient:
     ) -> None:
         self.allowed_hosts = allowed_hosts
         self.min_interval = min_interval
+        self._custom_transport = transport is not None
         self._last: Dict[str, float] = {}
         self._lock = threading.Lock()
         self._client = httpx.Client(
@@ -83,8 +87,21 @@ class SafeClient:
 
     def get(self, url: str, params: Optional[Mapping[str, str]] = None) -> httpx.Response:
         self.check(url, params)
-        self._throttle(urlsplit(url).hostname or "")
+        host = urlsplit(url).hostname or ""
+        if host == ARXIV_HOST and not self._custom_transport:
+            return self._get_arxiv(url, params)
+        self._throttle(host)
         return self._client.get(url, params=params)
+
+    def _get_arxiv(self, url: str, params: Optional[Mapping[str, str]]) -> httpx.Response:
+        global _arxiv_last
+        # arXiv legacy API allows one connection, with at least three seconds between requests.
+        with _arxiv_lock:
+            wait = _arxiv_last + 3.1 - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            _arxiv_last = time.monotonic()
+            return self._client.get(url, params=params)
 
     def close(self) -> None:
         self._client.close()
