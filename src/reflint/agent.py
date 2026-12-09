@@ -1,7 +1,8 @@
 """核查流程编排。
 
 每条参考文献的处理流程：
-  1. 有标识符就先按标识符精确查询（DOI → Crossref/OpenAlex，arXiv ID → arXiv）；
+  1. 有标识符就先按标识符精确查询（DOI → Crossref/OpenAlex，都没有记录时再查 doi.org
+     注册信息和万方；arXiv ID → arXiv）；
   2. 按语言选数据源，用标题检索；
   3. 没找到可信匹配时改写检索式重查（去副标题、加第一作者）；
   4. 收集到的证据交给 verdict.decide() 做确定性判定；
@@ -55,7 +56,11 @@ class Checker:
 
     # ---- 选源 ----
     def plan_sources(self, ref: Reference) -> List[Source]:
-        active = [s for s in self.sources if getattr(s, "enabled", True)]
+        active = [
+            s
+            for s in self.sources
+            if getattr(s, "enabled", True) and (ref.lang in s.languages or not s.search_languages_only)
+        ]
         # 覆盖该语言的源排在前面
         return sorted(active, key=lambda s: ref.lang not in s.languages)
 
@@ -91,9 +96,14 @@ class Checker:
 
     # ---- 内部步骤 ----
     def _resolve_identifiers(self, ref: Reference, ev: Evidence) -> None:
+        settled = set()  # 已有记录或已被权威否定的标识符类型，兜底源不再查
         for src in self.sources:
+            if not getattr(src, "enabled", True):
+                continue
             for kind, value in (("doi", ref.doi), ("arxiv", ref.arxiv_id)):
                 if not value or kind not in src.identifiers:
+                    continue
+                if src.fallback_resolver and kind in settled:
                     continue
                 action = f"resolve_{kind}"
                 try:
@@ -107,13 +117,18 @@ class Checker:
                     continue
                 _add_unique(ev.sources_queried, src.name)
                 if res.found and res.candidate:
+                    settled.add(kind)
                     ev.identifier_hits.append(res.candidate)
-                    ev.attempts.append(SourceAttempt(src.name, action, value, AttemptStatus.HIT))
+                    ev.attempts.append(SourceAttempt(src.name, action, value, AttemptStatus.HIT, res.note))
+                elif res.found:
+                    ev.identifier_registered.append(f"{src.name}，{res.note}" if res.note else src.name)
+                    ev.attempts.append(SourceAttempt(src.name, action, value, AttemptStatus.REGISTERED, res.note))
                 elif res.authoritative:
+                    settled.add(kind)
                     ev.identifier_missing.append(src.name)
-                    ev.attempts.append(SourceAttempt(src.name, action, value, AttemptStatus.NOT_FOUND))
+                    ev.attempts.append(SourceAttempt(src.name, action, value, AttemptStatus.NOT_FOUND, res.note))
                 else:
-                    ev.attempts.append(SourceAttempt(src.name, action, value, AttemptStatus.MISS))
+                    ev.attempts.append(SourceAttempt(src.name, action, value, AttemptStatus.MISS, res.note))
 
     def _search(self, src: Source, ref: Reference, query: str, ev: Evidence) -> None:
         try:

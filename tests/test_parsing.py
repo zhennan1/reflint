@@ -1,4 +1,7 @@
+import pytest
+
 from reflint.parsing import parse_text
+from reflint.parsing.common import find_doi
 
 BIB = r"""
 @inproceedings{vaswani2017,
@@ -53,3 +56,15 @@ def test_latex_bibitem():
 \end{thebibliography}"""
     refs = parse_text(tex)
     assert [r.key for r in refs] == ["a", "b"]
+
+
+@pytest.mark.parametrize(
+    "text,doi",
+    [
+        ("(doi:10.1109/CVPR.2016.90)", "10.1109/cvpr.2016.90"),
+        ("DOI：10.13328/j.cnki.jos.007438。", "10.13328/j.cnki.jos.007438"),
+        ("https://doi.org/10.1016/S0140-6736(20)30183-5.", "10.1016/s0140-6736(20)30183-5"),
+    ],
+)
+def test_find_doi_trims_trailing_punctuation(text, doi):
+    assert find_doi(text) == doi

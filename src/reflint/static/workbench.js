@@ -6,7 +6,7 @@ const text = byId("references");
 const fileInput = byId("file");
 const checkButton = byId("check");
 const actionLabels = {search: "题名检索", resolve_doi: "DOI 核验", resolve_arxiv: "arXiv ID 核验"};
-const attemptLabels = {hit: "返回记录", miss: "未收录或无结果", not_found: "来源明确未找到", error: "查询失败", skipped: "已跳过"};
+const attemptLabels = {hit: "返回记录", registered: "已注册，无元数据", miss: "未收录或无结果", not_found: "来源明确未找到", error: "查询失败", skipped: "已跳过"};
 const fieldLabels = {title: "题名", authors: "作者", year: "年份", venue: "出处", doi: "DOI"};
 let confirmedInput;
 let report;

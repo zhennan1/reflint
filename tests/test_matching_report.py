@@ -1,5 +1,5 @@
 from reflint.matching import compare, title_similarity
-from reflint.models import Reference, Severity, Status
+from reflint.models import Candidate, Reference, Severity, Status
 from reflint.report import USAGE_NOTICE, to_json, to_markdown
 from reflint.agent import Checker
 
@@ -29,3 +29,14 @@ def test_report_contains_notice_and_no_auto_replace_for_fabricated():
     fabricated_section = md.split("Totally Fake Paper Title", 1)[1]
     assert "```bibtex" not in fabricated_section
     assert '"status_label": "元数据不一致"' in to_json(results)
+
+
+def test_compare_uses_closest_title_of_bilingual_record():
+    record = Candidate(
+        source="wanfang",
+        title="面向中文参考文献的自动核查方法研究",
+        other_titles=["Automatic Verification of Chinese References"],
+    )
+    sim, diffs = compare(Reference(raw="", title="Automatic verification of Chinese references"), record)
+    assert sim == 1.0
+    assert not [d for d in diffs if d.field == "title"]

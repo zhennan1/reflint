@@ -58,14 +58,18 @@ def compare_authors(ours: List[str], theirs: List[str]) -> Tuple[Severity, str]:
 
 
 def compare(ref: Reference, cand: Candidate) -> Tuple[float, List[FieldDiff]]:
-    """返回 (标题相似度, 字段差异列表)。"""
-    sim = title_similarity(ref.title, cand.title)
+    """返回 (标题相似度, 字段差异列表)。记录有多个语种的题名时，取与引用最接近的一个。"""
+    sim, title = max(
+        ((title_similarity(ref.title, t), t) for t in [cand.title, *cand.other_titles] if t),
+        key=lambda pair: pair[0],
+        default=(0.0, cand.title),
+    )
     diffs: List[FieldDiff] = []
 
     if ref.title and SAME_TITLE > sim >= CLOSE_TITLE:
-        diffs.append(FieldDiff("title", ref.title, cand.title, Severity.MAJOR))
-    elif ref.title and sim >= SAME_TITLE and normalize(ref.title) != normalize(cand.title):
-        diffs.append(FieldDiff("title", ref.title, cand.title, Severity.MINOR))
+        diffs.append(FieldDiff("title", ref.title, title, Severity.MAJOR))
+    elif ref.title and sim >= SAME_TITLE and normalize(ref.title) != normalize(title):
+        diffs.append(FieldDiff("title", ref.title, title, Severity.MINOR))
 
     sev, _note = compare_authors(ref.authors, cand.authors)
     if sev != Severity.OK:

@@ -6,6 +6,11 @@
 "疑似虚构"只有两种正面证据：
   1. 文献自带的 DOI / arXiv ID 被权威源明确回答"不存在"，且按标题也搜不到；
   2. 文献自带的标识符指向的是一篇完全不同的文献，且按标题也搜不到。
+
+两条都要求"按标题也搜不到"有说服力。中文文献在现有数据源里的标题覆盖不完整，
+所以中文条目不适用这两条，只判"未能核实"，并把标识符的问题写进依据。
+TODO(zh-sources): 万方接口用真实 key 实测、eval 上中文真实误报率为 0 之后，
+  再考虑让完成了万方检索的中文条目适用这两条。
 """
 
 from __future__ import annotations
@@ -23,6 +28,7 @@ class Evidence:
 
     identifier_missing: List[str] = field(default_factory=list)  # 确认所管辖标识符不存在的来源
     identifier_hits: List[Candidate] = field(default_factory=list)  # 按标识符查到的记录
+    identifier_registered: List[str] = field(default_factory=list)  # 确认标识符已注册、但没有元数据的来源
     search_hits: List[Candidate] = field(default_factory=list)
     attempts: List[SourceAttempt] = field(default_factory=list)
     sources_queried: List[str] = field(default_factory=list)
@@ -91,23 +97,33 @@ def decide(ref: Reference, ev: Evidence) -> CheckResult:
     checked_title = ref.title and title_checks and all(
         attempt.status in (AttemptStatus.HIT, AttemptStatus.MISS) for attempt in title_checks
     )
-    if checked_title and ev.identifier_missing and not ev.identifier_hits:
-        result.status = Status.SUSPECTED_FABRICATED
-        result.best, result.title_similarity, result.diffs = None, None, []
-        result.reasons.append(
-            f"所给标识符在 {'、'.join(ev.identifier_missing)} 中不存在，且按标题未检索到该文献"
-        )
-        return result
+    # 中文文献按标题查不到不能当作反证，见模块说明
+    title_miss_is_evidence = checked_title and ref.lang != "zh"
 
-    if checked_title and ev.identifier_hits:
-        id_sim, _ = compare(ref, ev.identifier_hits[0])
-        if id_sim < UNRELATED_TITLE:
+    if ev.identifier_missing and not ev.identifier_hits:
+        missing = "、".join(ev.identifier_missing)
+        if title_miss_is_evidence:
             result.status = Status.SUSPECTED_FABRICATED
-            result.best, result.title_similarity, result.diffs = ev.identifier_hits[0], None, []
-            result.reasons.append(
-                f"所给标识符指向另一篇文献《{ev.identifier_hits[0].title}》，且按标题未检索到该文献"
-            )
+            result.best, result.title_similarity, result.diffs = None, None, []
+            result.reasons.append(f"所给标识符在 {missing} 中不存在，且按标题未检索到该文献")
             return result
+        result.reasons.append(f"所给标识符在 {missing} 中不存在，请核对")
+
+    if ev.identifier_hits:
+        other = ev.identifier_hits[0]
+        id_sim, _ = compare(ref, other)
+        if id_sim < UNRELATED_TITLE:
+            if title_miss_is_evidence:
+                result.status = Status.SUSPECTED_FABRICATED
+                result.best, result.title_similarity, result.diffs = other, None, []
+                result.reasons.append(f"所给标识符指向另一篇文献《{other.title}》，且按标题未检索到该文献")
+                return result
+            result.reasons.append(f"所给标识符指向另一篇文献《{other.title}》，请核对")
+
+    if ev.identifier_registered and not ev.identifier_hits:
+        result.reasons.append(
+            f"所给标识符已注册（{'、'.join(ev.identifier_registered)}），但已查询的数据源没有它的题名等元数据，无法比对"
+        )
 
     # 兜底：查不到 ≠ 造假
     result.status = Status.UNVERIFIED

@@ -15,6 +15,8 @@
 
 "查不到"永远不会被判成"疑似虚构"。这条规则写在代码里（`src/reflint/verdict.py`），有测试守着，不依赖提示词。
 
+中文文献在现有数据源里的标题覆盖不完整，"按标题也搜不到"不能当作证据，所以中文条目暂不判"疑似虚构"。所给 DOI 不存在或指向别的文献时，报告会提示核对。
+
 ## 快速开始
 
 需要 [uv](https://docs.astral.sh/uv/)。
@@ -44,6 +46,8 @@ Web 单次最多处理 200 条、100,000 字符。应用在内存中读取上传
 
 部署时建议设置 `REFLINT_MAILTO=<联系邮箱>`，Crossref 会把带联系方式的请求分到更稳定的"礼貌池"。
 
+有万方数据开放平台的 key 时，设置 `WFDATA_APP_KEY=<key>`，中文文献会多查万方的期刊、学位论文和会议论文。key 在 [ai.wfdata.com](https://ai.wfdata.com/) 登录后创建，只从环境变量读取。
+
 ## 流程
 
 ```
@@ -55,15 +59,24 @@ Web 单次最多处理 200 条、100,000 字符。应用在内存中读取上传
      → 报告：结论 + 证据链接 + 修复建议（report.py）
 ```
 
-当前接入的数据源：Crossref、OpenAlex、arXiv。DBLP 已写好但默认关闭（在线 API 返回人机验证页）。中文数据源还在调研，见 [docs/zh-sources.md](docs/zh-sources.md)。
+当前接入的数据源：
+
+- Crossref、OpenAlex：DOI 查询和标题检索；
+- doi.org：Crossref、OpenAlex 都没有某个 DOI 时，查它的注册机构，确认 DOI 是否存在。知网（CNKI）和中文 DOI（ISTIC）注册的 DOI 也能确认，但拿不到题名等元数据；
+- 万方数据开放平台：设置 `WFDATA_APP_KEY` 后启用，只用于中文文献的标题检索和 DOI 查询；
+- arXiv：arXiv ID 查询和标题检索；
+- DBLP：已写好但默认关闭（在线 API 返回人机验证页）。
+
+知网、百度学术等中文数据库的调研结论见 [docs/zh-sources.md](docs/zh-sources.md)。
 
 ## 由代码强制的限制
 
 | 限制 | 位置 | 测试 |
 |---|---|---|
-| 只访问白名单里的学术数据库域名，只发 GET，不跟随重定向 | `net.py` | `tests/test_net.py` |
+| 只访问白名单里的学术数据库域名，只发 GET，不跟随重定向；只接受 POST 的检索接口（万方）逐个登记 | `net.py` | `tests/test_net.py` |
 | 单次请求长度有上限，防止把稿件正文发出去 | `net.py` | `tests/test_net.py` |
 | 查不到或查询失败不能判为"疑似虚构" | `verdict.py` | `tests/test_verdict.py` |
+| 中文条目暂不判"疑似虚构" | `verdict.py` | `tests/test_agent_sources.py` |
 | LLM 只收到单条参考文献；LLM 不能产生"疑似虚构" | `agent.py`、`llm.py` | （LLM 后端接入后补测试） |
 | 报告带用途声明；不提供"一键替换成真文献" | `report.py` | `tests/test_matching_report.py` |
 | Web 输入在内存中处理，预览不触发数据库查询 | `web.py` | `tests/test_web.py` |
@@ -84,7 +97,7 @@ src/reflint/
   models.py      数据模型与四态定义
   net.py         受限出网客户端
   parsing/       BibTeX / LaTeX / 纯文本 / PDF 解析
-  sources/       数据源适配器（crossref, openalex, arxiv, dblp, chinese）
+  sources/       数据源适配器（crossref, openalex, doiorg, wanfang, arxiv, dblp）
   matching.py    字段比对
   verdict.py     四态判定
   agent.py       核查流程编排
