@@ -6,6 +6,8 @@
 指标：
   - 虚构召回率：label=fake 的条目中，被判为"疑似虚构"的比例
   - 真实误报率：label=real 的条目中，被判为"疑似虚构"的比例（最关键的伦理指标，分语言看）
+  - 真实误标率：label=real 的条目中，被判为"元数据不一致"的比例（条目写对了却让作者去改）
+  - 不一致检出率：label=mismatch 的条目中，被判为"元数据不一致"的比例
   - 未能核实率：label=real 的条目中，被判为"未能核实"的比例（反映覆盖不足）
 
 用法：uv run python eval/run_eval.py eval/data/seed.jsonl
@@ -41,12 +43,14 @@ def main(path: str) -> None:
         stats[lang][f"{label}_total"] += 1
         stats[lang][f"{label}->{res.status.value}"] += 1
         ok = {
-            "real": res.status in (Status.VERIFIED, Status.METADATA_MISMATCH),
+            "real": res.status == Status.VERIFIED,
             "fake": res.status == Status.SUSPECTED_FABRICATED,
             "mismatch": res.status == Status.METADATA_MISMATCH,
         }[label]
         if not ok:
             print(f"[{lang}] 期望 {label}，得到 {res.status.label_zh}：{row['raw'][:80]}")
+            if "查询失败" in res.coverage_note:
+                print(f"      {res.coverage_note}")
 
     print()
     fab = Status.SUSPECTED_FABRICATED.value
@@ -57,7 +61,11 @@ def main(path: str) -> None:
             print(f"  虚构召回率   {s[f'fake->{fab}'] / fake:.1%}")
         if real:
             print(f"  真实误报率   {s[f'real->{fab}'] / real:.1%}")
+            print(f"  真实误标率   {s[f'real->{Status.METADATA_MISMATCH.value}'] / real:.1%}")
             print(f"  真实未能核实 {s[f'real->{Status.UNVERIFIED.value}'] / real:.1%}")
+        if s["mismatch_total"]:
+            hit = s[f"mismatch->{Status.METADATA_MISMATCH.value}"]
+            print(f"  不一致检出率 {hit / s['mismatch_total']:.1%}")
 
 
 if __name__ == "__main__":

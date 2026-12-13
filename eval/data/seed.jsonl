@@ -3,3 +3,13 @@
 {"raw": "Devlin, J., Chang, M., Lee, K., Toutanova, K. (2019). BERT: Pre-training of deep bidirectional transformers for language understanding. arXiv:1810.04805", "label": "real", "lang": "en"}
 {"raw": "J. Smith, L. Wang, \"Self-correcting large language models for verifiable scientific citation,\" Nature Machine Intelligence, 2024. doi:10.1038/s42256-024-99999-x", "label": "fake", "lang": "en", "note": "人工构造：DOI 和题名均为虚构"}
 {"raw": "He, K., Zhang, X., Ren, S., Sun, J. (2012). Deep residual learning for image recognition. In CVPR.", "label": "mismatch", "lang": "en", "note": "年份扰动"}
+{"raw": "Vaswani A, Shazeer N, Parmar N, et al. Attention is all you need[C]//Advances in Neural Information Processing Systems. 2017: 5998-6008.", "label": "real", "lang": "en"}
+{"raw": "He K, Zhang X, Ren S, et al. Deep residual learning for image recognition[C]//Proceedings of the IEEE Conference on Computer Vision and Pattern Recognition. 2016: 770-778.", "label": "real", "lang": "en"}
+{"raw": "Kingma D P, Ba J. Adam: A method for stochastic optimization[EB/OL]. arXiv:1412.6980, 2014.", "label": "real", "lang": "en"}
+{"raw": "Brown T, Mann B, Ryder N, et al. Language models are few-shot learners[C]//Advances in Neural Information Processing Systems. 2020: 1877-1901.", "label": "real", "lang": "en"}
+{"raw": "Goodfellow I, Bengio Y, Courville A. Deep Learning[M]. Cambridge: MIT Press, 2016.", "label": "real", "lang": "en"}
+{"raw": "Hochreiter S, Schmidhuber J. Long short-term memory[J]. Neural Computation, 1997, 9(8): 1735-1780.", "label": "real", "lang": "en"}
+{"raw": "周志华. 机器学习[M]. 北京: 清华大学出版社, 2016.", "label": "real", "lang": "zh", "note": "数据源中有另一作者的同名记录，不应按它给修正建议"}
+{"raw": "李航. 统计学习方法[M]. 北京: 清华大学出版社, 2012.", "label": "real", "lang": "zh"}
+{"raw": "周飞燕, 金林鹏, 董军. 卷积神经网络研究综述[J]. 计算机学报, 2017, 40(6): 1229-1251.", "label": "real", "lang": "zh"}
+{"raw": "刘峤, 李杨, 段宏, 等. 知识图谱构建技术综述[J]. 计算机研究与发展, 2016, 53(3): 582-600.", "label": "real", "lang": "zh"}
