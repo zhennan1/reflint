@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from difflib import SequenceMatcher
-from typing import List, Optional, Tuple
+from typing import List, Optional, Set, Tuple
 
 from .models import Candidate, FieldDiff, Reference, Severity
 
@@ -31,30 +31,120 @@ def title_similarity(a: Optional[str], b: Optional[str]) -> float:
     return SequenceMatcher(None, na, nb).ratio()
 
 
-def family_name(name: str) -> str:
-    # TODO(matching): 中文作者的拼音写法（"Zhang San" vs "张三"）目前无法匹配
+CJK = re.compile(r"[一-鿿]")
+# NFKD 拆不开的拉丁字母
+_FOLD = str.maketrans({"ł": "l", "ø": "o", "đ": "d", "ð": "d", "ı": "i", "ß": "ss", "æ": "ae", "œ": "oe"})
+_SUFFIXES = {"jr", "sr", "ii", "iii", "iv"}
+
+FamilyName = Tuple[str, ...]  # 按词拆开的姓，如 ("van", "der", "maaten")
+
+
+def _name_words(s: str) -> List[str]:
+    """归一化并去掉变音符号（Müller / Muller、Łukasz / Lukasz 视为相同）。"""
+    s = unicodedata.normalize("NFKD", normalize(s).translate(_FOLD))
+    return "".join(c for c in s if not unicodedata.combining(c)).split()
+
+
+def _is_initials(token: str) -> bool:
+    """"A"、"A."、"D.P."、"J.-Y."、"KM" 这类名字首字母。"""
+    letters = re.sub(r"[.\-‐–]", "", token)
+    if not (letters.isalpha() and letters.isupper()):
+        return False
+    return len(letters) <= 2 or (len(letters) == 3 and "." in token)
+
+
+def family_names(name: str) -> Set[FamilyName]:
+    """一个姓名可能的姓。写法有歧义时返回多个，比对时任一个对上即可。
+
+    GB/T 7714 和不少期刊把姓写在前面、名缩写在后面且不加逗号（"Vaswani A"、"Kingma D P"），
+    这时最后一个词是名的首字母，不是姓。
+    """
     name = name.strip()
-    if re.search(r"[一-鿿]", name):
-        return name.replace(" ", "")  # 中文姓名整体比较
+    if CJK.search(name):
+        # 中文姓名整体比较。有的数据库按"名 姓"存（"志华 周"），两种顺序都接受
+        parts = name.replace(",", " ").replace("，", " ").split()
+        return {("".join(parts),), ("".join(reversed(parts)),)} if parts else set()
     if "," in name:  # "Vaswani, Ashish"
-        return normalize(name.split(",")[0])
-    parts = normalize(name).split()
-    return parts[-1] if parts else ""
+        family = tuple(_name_words(name.split(",")[0]))
+        return {family} if family else set()
+
+    tokens = [t for t in name.split() if _name_words(t)]
+    while len(tokens) > 1 and _name_words(tokens[-1])[-1] in _SUFFIXES:
+        tokens.pop()
+    if not tokens:
+        return set()
+
+    trailing = 0
+    while trailing < len(tokens) - 1 and _is_initials(tokens[-1 - trailing]):
+        trailing += 1
+    head = tokens[: len(tokens) - trailing]
+    found: Set[FamilyName] = set()
+    if trailing and any(len(w) > 1 for t in head for w in _name_words(t)):
+        found.add(tuple(w for t in head for w in _name_words(t)))  # 姓在前："Van Der Maaten L"
+    # 末尾是单个字母时一定是名的首字母；是两个大写字母时也可能是短姓（"Kaiming HE"）
+    if not found or len(_name_words(tokens[-1])[0]) > 1:
+        rest = list(tokens)
+        while len(rest) > 1 and _is_initials(rest[0]):
+            rest.pop(0)
+        found.add(tuple(_name_words(rest[-1])))  # 姓在后："A. Vaswani"、"Ashish Vaswani"
+    return found
+
+
+def same_person(a: str, b: str) -> bool:
+    """按姓判断两个写法可能是同一人。名的缩写写法太多，不参与判断。"""
+    for x in family_names(a):
+        for y in family_names(b):
+            short, long = sorted((x, y), key=len)
+            if long[-len(short):] == short:  # "Maaten" 与 "van der Maaten"
+                return True
+    if CJK.search(a) or CJK.search(b):
+        return False
+    words = _name_words(a)  # 全名只是姓名顺序不同："Zhang Wei" / "Wei Zhang"
+    return len(words) > 1 and sorted(words) == sorted(_name_words(b))
 
 
 def compare_authors(ours: List[str], theirs: List[str]) -> Tuple[Severity, str]:
+    # TODO(matching): 中文作者的拼音写法（"Zhang San" vs "张三"）目前无法匹配
+    ours = [x for x in ours if family_names(x)]
+    theirs = [x for x in theirs if family_names(x)]
     if not ours or not theirs:
         return Severity.OK, ""
-    a = [family_name(x) for x in ours if x]
-    b = {family_name(x) for x in theirs if x}
-    if not a:
-        return Severity.OK, ""
-    if a[0] not in b:
+    missing = [x for x in ours if not any(same_person(x, y) for y in theirs)]
+    if ours[0] in missing:
         return Severity.MAJOR, "第一作者不一致"
-    missing = [x for x in a if x not in b]
     if missing:
         return Severity.MINOR, f"{len(missing)} 位作者未在记录中找到"
     return Severity.OK, ""
+
+
+def _is_generic_title(title: Optional[str]) -> bool:
+    """"机器学习"、"Deep Learning" 这类很短的题名，同名的不同文献很常见。"""
+    t = normalize(title)
+    return len(t.replace(" ", "")) <= 6 if CJK.search(t) else len(t.split()) <= 2
+
+
+def is_homonym(ref: Reference, cand: Candidate) -> bool:
+    """题名相同或相近，但作者对不上，很可能是另一篇同名文献。
+
+    两种情况：作者没有一位重合，年份也相差两年以上；或者题名很短，第一作者又对不上。
+    标识符一致时不算。一方是中文姓名、另一方是拼音时无法比较，也不算。
+    """
+    if ref.doi and cand.doi and ref.doi.lower() == cand.doi.lower():
+        return False
+    if ref.arxiv_id and cand.source == "arxiv" and cand.record_id == ref.arxiv_id:
+        return False
+    ours = [x for x in ref.authors if family_names(x)]
+    theirs = [x for x in cand.authors if family_names(x)]
+    if not ours or not theirs:
+        return False
+    if any(map(CJK.search, ours)) != any(map(CJK.search, theirs)):
+        return False
+    if any(same_person(ours[0], y) for y in theirs):
+        return False
+    if _is_generic_title(ref.title):
+        return True
+    year_differs = bool(ref.year and cand.year and abs(ref.year - cand.year) > 1)
+    return year_differs and not any(same_person(x, y) for x in ours for y in theirs)
 
 
 def compare(ref: Reference, cand: Candidate) -> Tuple[float, List[FieldDiff]]:

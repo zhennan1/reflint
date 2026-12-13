@@ -9,6 +9,10 @@
 
 两条都要求"按标题也搜不到"有说服力。中文文献在现有数据源里的标题覆盖不完整，
 所以中文条目不适用这两条，只判"未能核实"，并把标识符的问题写进依据。
+
+检索到题名相同、但作者对不上的记录时，它很可能是另一篇同名文献（见 matching.is_homonym）。
+这种记录不用来下结论，也不给修正建议，否则作者照着改会把正确的引用改错；
+它同时说明题名检索有结果，所以也不能当作"按标题搜不到"。
 TODO(zh-sources): 万方接口用真实 key 实测、eval 上中文真实误报率为 0 之后，
   再考虑让完成了万方检索的中文条目适用这两条。
 """
@@ -18,7 +22,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
-from .matching import CLOSE_TITLE, SAME_TITLE, UNRELATED_TITLE, compare, score
+from .matching import CLOSE_TITLE, SAME_TITLE, UNRELATED_TITLE, compare, is_homonym, score
 from .models import AttemptStatus, Candidate, CheckResult, FieldDiff, Reference, Severity, SourceAttempt, Status
 
 
@@ -46,6 +50,11 @@ def best_match(ref: Reference, cands: List[Candidate]) -> Tuple[Optional[Candida
     return best
 
 
+def is_clean_match(sim: float, diffs: List[FieldDiff]) -> bool:
+    """题名一致且没有严重的字段差异，足以判"已核实"。"""
+    return sim >= SAME_TITLE and not _has_major(diffs)
+
+
 def coverage_note(ref: Reference, ev: Evidence) -> str:
     parts = []
     if ev.sources_queried:
@@ -59,7 +68,9 @@ def coverage_note(ref: Reference, ev: Evidence) -> str:
 
 def decide(ref: Reference, ev: Evidence) -> CheckResult:
     pool = ev.identifier_hits + ev.search_hits
-    cand, sim, diffs = best_match(ref, pool)
+    homonyms = [c for c in pool if is_homonym(ref, c)]
+    cand, sim, diffs = best_match(ref, [c for c in pool if c not in homonyms])
+    homonym, homonym_sim, _ = best_match(ref, homonyms)
     result = CheckResult(
         reference=ref,
         status=Status.UNVERIFIED,
@@ -84,7 +95,7 @@ def decide(ref: Reference, ev: Evidence) -> CheckResult:
             result.reasons.append(
                 f"文献存在，但所给标识符在 {'、'.join(ev.identifier_missing)} 中不存在，请改用记录中的标识符"
             )
-        elif sim >= SAME_TITLE and not _has_major(diffs):
+        elif is_clean_match(sim, diffs):
             result.status = Status.VERIFIED
             result.reasons.append(f"在 {cand.source} 找到匹配记录")
         else:
@@ -97,8 +108,9 @@ def decide(ref: Reference, ev: Evidence) -> CheckResult:
     checked_title = ref.title and title_checks and all(
         attempt.status in (AttemptStatus.HIT, AttemptStatus.MISS) for attempt in title_checks
     )
-    # 中文文献按标题查不到不能当作反证，见模块说明
-    title_miss_is_evidence = checked_title and ref.lang != "zh"
+    homonym_found = homonym is not None and homonym_sim >= CLOSE_TITLE
+    # 中文文献按标题查不到、或者查到了同名记录，都不能当作反证，见模块说明
+    title_miss_is_evidence = checked_title and ref.lang != "zh" and not homonym_found
 
     if ev.identifier_missing and not ev.identifier_hits:
         missing = "、".join(ev.identifier_missing)
@@ -130,8 +142,20 @@ def decide(ref: Reference, ev: Evidence) -> CheckResult:
     result.best = None
     result.title_similarity = None
     result.diffs = []
+    if homonym_found:
+        result.reasons.append(_describe_homonym(homonym))
     result.reasons.append("在已查询的数据源中未找到可信匹配")
     return result
+
+
+def _describe_homonym(c: Candidate) -> str:
+    authors = "、".join([a for a in c.authors if a][:3])
+    about = "，".join(x for x in (authors, str(c.year or "")) if x)
+    link = f" {c.url}" if c.url else ""
+    return (
+        f"在 {c.source} 检索到同名记录《{c.title}》（{about}）{link}，但作者对不上，可能是另一篇文献；"
+        "如果引用的就是这一篇，请核对作者和年份"
+    )
 
 
 def _has_major(diffs: List[FieldDiff]) -> bool:
