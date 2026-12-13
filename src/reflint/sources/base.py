@@ -11,6 +11,9 @@ from ..models import Candidate, Reference
 from ..net import EgressDenied, SafeClient
 
 
+RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
+
+
 class SourceError(RuntimeError):
     """网络错误、限流、格式变化等。它意味着"没查成"，绝不意味着"不存在"。"""
 
@@ -56,7 +59,11 @@ class Source(ABC):
     def resolve_arxiv(self, arxiv_id: str) -> Resolution:
         raise NotImplementedError
 
-    max_retries: int = 3
+    max_retries: int = 3  # 限流和服务端临时错误
+    max_network_retries: int = 2  # 超时、断连。每次可能等满超时时间，所以次数更少
+    retry_delay: float = 1.0
+    # 服务端要求等待更久时（例如当日额度用完）不再重试，直接记为查询失败
+    max_retry_after: float = 15.0
     # HTTP 401/403 时附在错误信息后的提示，需要 key 的源填写
     auth_hint: str = ""
 
@@ -69,21 +76,32 @@ class Source(ABC):
         return r
 
     def _send(self, request: Callable[[], httpx.Response], none_on_404: bool) -> Optional[httpx.Response]:
-        for attempt in range(self.max_retries + 1):
+        network_failures = retries = 0
+        while True:
             try:
                 r = request()
             except EgressDenied:
                 raise  # 策略违规是程序错误，必须暴露出来
+            except httpx.TransportError as e:
+                if network_failures >= min(self.max_network_retries, self.max_retries):
+                    raise SourceError(f"{self.name} 请求失败：{e or type(e).__name__}") from e
+                time.sleep(self.retry_delay * 2**network_failures)
+                network_failures += 1
+                continue
             except Exception as e:
                 raise SourceError(f"{self.name} 请求失败：{e}") from e
-            if r.status_code not in (429, 503) or attempt == self.max_retries:
+            if r.status_code not in RETRY_STATUS or retries >= self.max_retries:
                 break
             retry_after = r.headers.get("retry-after", "")
-            time.sleep(min(float(retry_after), 10.0) if retry_after.isdigit() else 1.0 * 2**attempt)
+            wait = float(retry_after) if retry_after.isdigit() else self.retry_delay * 2**retries
+            if wait > self.max_retry_after:
+                break
+            time.sleep(wait)
+            retries += 1
         if r.status_code == 404 and none_on_404:
             return None
         if r.status_code == 429:
-            raise SourceError(f"{self.name} 限流（HTTP 429），重试 {self.max_retries} 次后仍失败")
+            raise SourceError(f"{self.name} 限流（HTTP 429），重试 {retries} 次后仍失败")
         if r.status_code in (401, 403):
             raise SourceError(f"{self.name} 拒绝访问（HTTP {r.status_code}）{self.auth_hint}")
         if r.status_code == 202 or "text/html" in r.headers.get("content-type", ""):

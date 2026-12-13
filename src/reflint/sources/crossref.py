@@ -9,6 +9,7 @@ from ..models import Candidate, Reference
 from .base import Resolution, Source, SourceError
 
 API = "https://api.crossref.org/works"
+FIELDS = "DOI,title,author,issued,container-title"
 
 
 def _to_candidate(item: dict) -> Candidate:
@@ -49,7 +50,8 @@ class CrossrefSource(Source):
         return Resolution(found=True, candidate=_to_candidate(data["message"]))
 
     def search(self, ref: Reference, query: str, limit: int = 5) -> List[Candidate]:
-        params = {"query.bibliographic": query, "rows": str(limit)}
+        # 只取用得到的字段，响应从几十 KB 降到几 KB
+        params = {"query.bibliographic": query, "rows": str(limit), "select": FIELDS}
         data = self._get_json(API, params)
         items = ((data or {}).get("message") or {}).get("items", [])
         return [_to_candidate(i) for i in items]

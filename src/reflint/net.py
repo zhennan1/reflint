@@ -45,6 +45,7 @@ POST_ENDPOINTS: FrozenSet[Tuple[str, str]] = frozenset(
 # 一条参考文献的标题加作者远小于这个长度；超出说明调用方在发不该发的东西。
 MAX_QUERY_CHARS = 600
 ARXIV_HOST = "export.arxiv.org"
+CROSSREF_HOST = "api.crossref.org"
 _arxiv_lock = threading.Lock()
 _arxiv_last = 0.0
 
@@ -56,6 +57,11 @@ class EgressDenied(RuntimeError):
 def _check_size(size: int) -> None:
     if size > MAX_QUERY_CHARS:
         raise EgressDenied(f"请求过长（{size} 字符），疑似外发了正文")
+
+
+def _crossref_interval() -> float:
+    # 匿名访问每秒 1 次（响应头 x-rate-limit-limit）；带联系方式的"礼貌池"更宽松
+    return 0.35 if os.environ.get("REFLINT_MAILTO") else 1.0
 
 
 def _user_agent() -> str:
@@ -78,7 +84,8 @@ class SafeClient:
         self.post_endpoints = post_endpoints
         self.min_interval = min_interval
         self._custom_transport = transport is not None
-        self._last: Dict[str, float] = {}
+        self._host_intervals = {} if self._custom_transport else {CROSSREF_HOST: _crossref_interval()}
+        self._next: Dict[str, float] = {}  # 每个域名下一次可以发请求的时间
         self._lock = threading.Lock()
         self._client = httpx.Client(
             timeout=timeout,
@@ -100,11 +107,13 @@ class SafeClient:
         return parts
 
     def _throttle(self, host: str) -> None:
+        interval = max(self.min_interval, self._host_intervals.get(host, 0.0))
         with self._lock:
-            wait = self._last.get(host, 0) + self.min_interval - time.monotonic()
-            if wait > 0:
-                time.sleep(wait)
-            self._last[host] = time.monotonic()
+            now = time.monotonic()
+            slot = max(now, self._next.get(host, 0.0))
+            self._next[host] = slot + interval
+        if slot > now:  # 在锁外等待，一个域名限速不拖慢其他域名
+            time.sleep(slot - now)
 
     def get(self, url: str, params: Optional[Mapping[str, str]] = None) -> httpx.Response:
         self.check(url, params)
