@@ -22,7 +22,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
-from .matching import CLOSE_TITLE, SAME_TITLE, UNRELATED_TITLE, compare, is_homonym, score
+from .matching import CLOSE_TITLE, SAME_TITLE, UNRELATED_TITLE, compare, is_homonym, points_elsewhere, score
 from .models import AttemptStatus, Candidate, CheckResult, FieldDiff, Reference, Severity, SourceAttempt, Status
 
 
@@ -80,6 +80,7 @@ def decide(ref: Reference, ev: Evidence) -> CheckResult:
         attempts=ev.attempts,
         coverage_note=coverage_note(ref, ev),
     )
+    wrong_target = next((c for c in ev.identifier_hits if points_elsewhere(ref, c)), None)
     title_found = cand is not None and sim >= CLOSE_TITLE
 
     # 没有标题时，只能依赖标识符
@@ -94,6 +95,12 @@ def decide(ref: Reference, ev: Evidence) -> CheckResult:
             result.status = Status.METADATA_MISMATCH
             result.reasons.append(
                 f"文献存在，但所给标识符在 {'、'.join(ev.identifier_missing)} 中不存在，请改用记录中的标识符"
+            )
+        elif wrong_target is not None:
+            # 题名对得上，但所给 DOI / arXiv ID 是别的文献的，读者会被带到错误的论文
+            result.status = Status.METADATA_MISMATCH
+            result.reasons.append(
+                f"文献存在，但所给标识符指向另一篇文献《{wrong_target.title}》，请改用记录中的标识符"
             )
         elif is_clean_match(sim, diffs):
             result.status = Status.VERIFIED
@@ -153,7 +160,7 @@ def _describe_homonym(c: Candidate) -> str:
     about = "，".join(x for x in (authors, str(c.year or "")) if x)
     link = f" {c.url}" if c.url else ""
     return (
-        f"在 {c.source} 检索到同名记录《{c.title}》（{about}）{link}，但作者对不上，可能是另一篇文献；"
+        f"在 {c.source} 检索到题名相同或相近的记录《{c.title}》（{about}）{link}，但作者对不上，可能是另一篇文献；"
         "如果引用的就是这一篇，请核对作者和年份"
     )
 

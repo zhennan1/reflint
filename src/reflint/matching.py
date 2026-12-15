@@ -126,8 +126,10 @@ def _is_generic_title(title: Optional[str]) -> bool:
 def is_homonym(ref: Reference, cand: Candidate) -> bool:
     """题名相同或相近，但作者对不上，很可能是另一篇同名文献。
 
-    两种情况：作者没有一位重合，年份也相差两年以上；或者题名很短，第一作者又对不上。
-    标识符一致时不算。一方是中文姓名、另一方是拼音时无法比较，也不算。
+    第一作者对不上，并且满足以下任一条：题名很短；题名只是相近；
+    其余作者也没有一位重合，年份又相差两年以上。
+    标识符一致时不算。一方是中文姓名、另一方是拼音时作者无法比较，
+    只在题名有出入、年份又相差两年以上时才算。
     """
     if ref.doi and cand.doi and ref.doi.lower() == cand.doi.lower():
         return False
@@ -137,14 +139,28 @@ def is_homonym(ref: Reference, cand: Candidate) -> bool:
     theirs = [x for x in cand.authors if family_names(x)]
     if not ours or not theirs:
         return False
+    year_differs = bool(ref.year and cand.year and abs(ref.year - cand.year) > 1)
     if any(map(CJK.search, ours)) != any(map(CJK.search, theirs)):
-        return False
+        # 作者无法比较；题名只是相近、年份又差得多时，没有依据认定是同一篇
+        same_title = normalize(ref.title) in map(normalize, [cand.title, *cand.other_titles])
+        return year_differs and not same_title
     if any(same_person(ours[0], y) for y in theirs):
         return False
     if _is_generic_title(ref.title):
         return True
-    year_differs = bool(ref.year and cand.year and abs(ref.year - cand.year) > 1)
+    if max(title_similarity(ref.title, t) for t in [cand.title, *cand.other_titles]) < SAME_TITLE:
+        return True  # 题名和第一作者都对不上，如 GAN 与 Conditional GAN
     return year_differs and not any(same_person(x, y) for x in ours for y in theirs)
+
+
+def points_elsewhere(ref: Reference, record: Candidate) -> bool:
+    """按标识符查到的记录是不是另一篇文献。题名语种不同时无法比较，不算。"""
+    titles = [t for t in [record.title, *record.other_titles] if t]
+    if not ref.title or not titles:
+        return False
+    if not any(bool(CJK.search(t)) == bool(CJK.search(ref.title)) for t in titles):
+        return False
+    return max(title_similarity(ref.title, t) for t in titles) < UNRELATED_TITLE
 
 
 def compare(ref: Reference, cand: Candidate) -> Tuple[float, List[FieldDiff]]:
