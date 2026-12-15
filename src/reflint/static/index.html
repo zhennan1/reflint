@@ -5,13 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f5f6f1">
   <title>溯引 reflint · 参考文献自查</title>
-  <link rel="stylesheet" href="/static/workbench.css">
-  <script src="/static/workbench.js" defer></script>
+  <link rel="stylesheet" href="static/workbench.css">
+  <script src="static/config.js" defer></script>
+  <script src="static/workbench.js" defer></script>
 </head>
 <body>
   <header class="top">
     <div class="wrap header-inner">
-      <a class="brand" href="/">溯引 <span>reflint</span></a>
+      <a class="brand" href="./">溯引 <span>reflint</span></a>
       <span class="header-note">投稿前自查</span>
     </div>
   </header>
@@ -52,7 +53,7 @@
       <aside class="panel guide" aria-labelledby="guide-title">
         <h2 id="guide-title">核查会发送什么？</h2>
         <p>请只提交参考文献列表。预览只解析，不查询外部数据库。</p>
-        <p>确认核查后，向白名单内的学术数据源发送检索所需的题名、作者或标识符；部署者启用 LLM 辅助时，个别条目会单条发给模型服务，预览时会写明。应用在内存中处理输入。</p>
+        <p>确认核查后，向白名单内的学术数据源发送检索所需的题名、作者或标识符；部署者启用 LLM 辅助时，个别条目会单条发给模型服务，预览时会写明。输入和报告只存在服务器内存中，不写入磁盘，报告默认在核查结束 30 分钟后删除，请及时下载。</p>
         <dl>
           <div><dt>单次上限</dt><dd>200 条 / 100,000 字符</dd></div>
           <div><dt>数据源</dt><dd>Crossref · OpenAlex · doi.org · arXiv；万方需部署方配置 key</dd></div>
@@ -65,6 +66,7 @@
       <p id="preview-llm" class="hint" hidden></p>
       <ol id="preview-list" class="preview-list"></ol>
       <button id="check" type="button" class="primary">确认并核查</button>
+      <button id="cancel" type="button" hidden>取消</button>
       <p id="check-activity" class="message" role="status" hidden></p>
       <p id="check-error" class="message error" role="alert" tabindex="-1" hidden></p>
     </section>

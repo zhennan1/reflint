@@ -5,6 +5,7 @@ const form = byId("reference-form");
 const text = byId("references");
 const fileInput = byId("file");
 const checkButton = byId("check");
+const cancelButton = byId("cancel");
 const actionLabels = {search: "题名检索", resolve_doi: "DOI 核验", resolve_arxiv: "arXiv ID 核验"};
 const attemptLabels = {hit: "返回记录", registered: "已注册，无元数据", miss: "未收录或无结果", not_found: "来源明确未找到", error: "查询失败", skipped: "已跳过"};
 const fieldLabels = {title: "题名", authors: "作者", year: "年份", venue: "出处", doi: "DOI"};
@@ -15,6 +16,7 @@ const llmOutcomeLabels = {
 };
 let confirmedInput;
 let report;
+let jobId;
 
 function node(tag, value, className) {
   const element = document.createElement(tag);
@@ -62,23 +64,54 @@ function inputSnapshot() {
   return {body: file, type: "text/x-bibtex"};
 }
 
-async function send(path, snapshot) {
+async function request(path, options) {
   let response;
   try {
-    response = await fetch(path, {
-      method: "POST",
-      headers: {"Content-Type": snapshot.type},
-      body: snapshot.body,
-      cache: "no-store",
-    });
+    response = await fetch((window.REFLINT_API || "") + path, {cache: "no-store", ...options});
   } catch {
-    throw new Error("无法连接核查服务，请检查连接后重试。");
+    const error = new Error("无法连接核查服务，请检查连接后重试。");
+    error.temporary = true;
+    throw error;
   }
   const data = await response.json().catch(() => null);
   if (!response.ok || !data) {
-    throw new Error(typeof data?.detail === "string" ? data.detail : "服务暂时无法完成请求，请稍后重试。");
+    const error = new Error(typeof data?.detail === "string" ? data.detail : "服务暂时无法完成请求，请稍后重试。");
+    error.temporary = response.status >= 500;
+    throw error;
   }
   return data;
+}
+
+function send(path, snapshot) {
+  return request(path, {method: "POST", headers: {"Content-Type": snapshot.type}, body: snapshot.body});
+}
+
+function progressText(job) {
+  if (job.state === "queued") return job.ahead ? "排队中，前面还有 " + job.ahead + " 个任务…" : "排队中，即将开始…";
+  return "正在查询学术数据库，已完成 " + job.done + " / " + job.total + " 条…";
+}
+
+// 轮询到任务结束。偶尔一次网络中断不影响后台任务，连续失败才报错。
+async function waitForJob(id) {
+  let failures = 0;
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    if (jobId !== id) return; // 用户已取消
+    let job;
+    try {
+      job = await request("/api/jobs/" + encodeURIComponent(id));
+      failures = 0;
+    } catch (error) {
+      failures += 1;
+      if (!error.temporary || failures >= 5) throw error;
+      continue;
+    }
+    if (jobId !== id) return;
+    if (job.state === "done") return job.report;
+    if (job.state === "failed") throw new Error(job.error);
+    if (job.state === "cancelled") return;
+    byId("check-activity").textContent = progressText(job);
+  }
 }
 
 function showError(errorId, error) {
@@ -133,16 +166,33 @@ checkButton.addEventListener("click", async () => {
   if (!confirmedInput) return;
   resetReport();
   byId("check-error").hidden = true;
-  setBusy(true, "check-activity", "正在查询学术数据库。耗时取决于条目数和数据源响应，请稍候…");
+  setBusy(true, "check-activity", "正在提交…");
   try {
-    report = await send("/api/check", confirmedInput);
-    renderReport();
-    showSection("report", "report-title");
+    jobId = (await send("/api/jobs", confirmedInput)).id;
+    cancelButton.disabled = false;
+    cancelButton.hidden = false;
+    report = await waitForJob(jobId);
+    if (report) {
+      renderReport();
+      showSection("report", "report-title");
+    }
   } catch (error) {
     showError("check-error", error);
   } finally {
+    jobId = undefined;
+    cancelButton.hidden = true;
     setBusy(false, "check-activity");
   }
+});
+
+cancelButton.addEventListener("click", () => {
+  if (!jobId) return;
+  const id = jobId;
+  jobId = undefined;
+  cancelButton.disabled = true;
+  byId("check-activity").textContent = "正在取消…";
+  // 已发出的查询会在后台结束，不用等。请求没送到也不影响页面，任务跑完后报告到期删除
+  request("/api/jobs/" + encodeURIComponent(id), {method: "DELETE"}).catch(() => {});
 });
 
 form.querySelectorAll("[name=mode]").forEach((radio) => radio.addEventListener("change", updateInputMode));

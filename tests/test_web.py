@@ -1,6 +1,11 @@
 """Integration tests for the optional Web workbench."""
 
 import asyncio
+import os
+import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 
 import httpx
@@ -9,6 +14,7 @@ import pytest
 pytest.importorskip("fastapi")
 
 from reflint import web
+from reflint.jobs import JobQueue
 from reflint.models import AttemptStatus, Candidate, CheckResult, FieldDiff, Severity, SourceAttempt, Status
 from reflint.agent import Checker
 from reflint.net import SafeClient
@@ -17,6 +23,14 @@ from reflint.sources import CrossrefSource
 
 BIB = b"@article{demo,title={An example reference},author={Example, Eve},year={2021}}"
 HEADERS = {"Content-Type": "text/x-bibtex"}
+
+
+@pytest.fixture(autouse=True)
+def fresh_jobs(monkeypatch):
+    queue = JobQueue()
+    monkeypatch.setattr(web, "jobs", queue)
+    yield queue
+    queue.shutdown()
 
 
 @pytest.fixture
@@ -53,6 +67,7 @@ def test_static_workbench_and_offline_file_preview(http, monkeypatch, tmp_path):
     assert "解析预览" in response.text
     assert http.get("/static/workbench.css").status_code == 200
     assert http.get("/static/workbench.js").status_code == 200
+    assert http.get("/static/workbench.js").headers["Cache-Control"] == "private, no-cache"
 
     response = http.post("/api/preview", content=b"\xef\xbb\xbf" + BIB, headers=HEADERS)
     assert response.status_code == 200
@@ -63,7 +78,7 @@ def test_static_workbench_and_offline_file_preview(http, monkeypatch, tmp_path):
     assert list(Path.cwd().iterdir()) == []
 
 
-@pytest.mark.parametrize("route", ["/api/preview", "/api/check"])
+@pytest.mark.parametrize("route", ["/api/preview", "/api/check", "/api/jobs"])
 def test_clear_input_errors(http, monkeypatch, route):
     monkeypatch.setattr(web, "MAX_REFS", 1)
     assert http.post(route, content=b"", headers=HEADERS).status_code == 400
@@ -83,7 +98,7 @@ def test_check_and_both_exports(http, monkeypatch):
     calls = []
 
     class DemoChecker:
-        def check_all(self, refs):
+        def check_all(self, refs, on_progress=None):
             calls.append([ref.title for ref in refs])
             return [
                 CheckResult(
@@ -156,7 +171,7 @@ def test_preview_discloses_chat_completions_service(http, monkeypatch):
     assert response.json()["llm"] == {"host": "llm.example.cn", "model": "compat-model"}
 
 
-@pytest.mark.parametrize("route", ["/api/preview", "/api/check"])
+@pytest.mark.parametrize("route", ["/api/preview", "/api/check", "/api/jobs"])
 def test_llm_misconfiguration_fails_before_any_query(http, monkeypatch, route):
     monkeypatch.setattr(web, "Checker", lambda **_: pytest.fail("LLM 配置有误时不应开始核查"))
     monkeypatch.setenv("REFLINT_LLM", "unknown")
@@ -173,7 +188,7 @@ def test_llm_misconfiguration_fails_before_any_query(http, monkeypatch, route):
 
 def test_legacy_form_entry_never_uses_llm(http, monkeypatch):
     class OfflineChecker:
-        def check_all(self, refs):
+        def check_all(self, refs, on_progress=None):
             return [CheckResult(ref, Status.UNVERIFIED) for ref in refs]
 
         def close(self):
@@ -184,3 +199,105 @@ def test_legacy_form_entry_never_uses_llm(http, monkeypatch):
     response = http.post("/check", data={"text": '[1] E. Example, "A literal title," 2021.'})
     assert response.status_code == 200
     assert "LLM" not in response.text
+
+
+def test_background_job_reports_progress_then_report(http, monkeypatch, fresh_jobs):
+    halfway, release = threading.Event(), threading.Event()
+
+    class SlowChecker:
+        def check_all(self, refs, on_progress=None):
+            on_progress(1)
+            halfway.set()
+            release.wait(5)
+            on_progress(2)
+            return [CheckResult(ref, Status.UNVERIFIED) for ref in refs]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(web, "Checker", SlowChecker)
+    created = http.post("/api/jobs", content=BIB * 2, headers=HEADERS)
+    assert created.status_code == 202
+    assert created.json()["total"] == 2
+    path = "/api/jobs/" + created.json()["id"]
+    assert halfway.wait(5)
+    response = http.get(path)
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.json() == {
+        "state": "running", "done": 1, "total": 2, "ahead": 0, "error": None, "report": None,
+    }
+    release.set()
+    fresh_jobs.get(created.json()["id"]).future.result(5)
+    data = http.get(path).json()
+    assert data["state"] == "done"
+    assert len(data["report"]["results"]) == 2
+    assert http.get("/api/jobs/unknown").status_code == 404
+
+
+def test_cancel_and_limits_over_http(http, monkeypatch):
+    release = threading.Event()
+
+    class SlowChecker:
+        def check_all(self, refs, on_progress=None):
+            release.wait(5)
+            on_progress(1)
+            pytest.fail("已取消的任务不应继续")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(web, "Checker", SlowChecker)
+    monkeypatch.setattr(web, "jobs", JobQueue(max_active_per_client=1))
+    path = "/api/jobs/" + http.post("/api/jobs", content=BIB, headers=HEADERS).json()["id"]
+    for route in ("/api/jobs", "/api/check"):  # 同步接口不能绕过限制
+        response = http.post(route, content=BIB, headers=HEADERS)
+        assert response.status_code == 429
+        assert "同一网络" in response.json()["detail"]
+    assert http.request("DELETE", path).status_code == 204
+    release.set()
+    for _ in range(500):
+        if http.get(path).json()["state"] == "cancelled":
+            break
+        time.sleep(0.01)
+    else:
+        pytest.fail("任务没有取消")
+
+
+def test_client_address_header_is_opt_in(monkeypatch):
+    def key(headers, host="127.0.0.1"):
+        raw = [(k.lower().encode(), v.encode()) for k, v in headers.items()]
+        return web._client_key(web.Request({"type": "http", "headers": raw, "client": (host, 1)}))
+
+    spoofed = {"CF-Connecting-IP": "203.0.113.9"}
+    monkeypatch.delenv("REFLINT_CLIENT_IP_HEADER", raising=False)
+    assert key(spoofed) == "127.0.0.1"
+    monkeypatch.setenv("REFLINT_CLIENT_IP_HEADER", "CF-Connecting-IP")
+    assert key(spoofed) == "203.0.113.9"
+    assert key({}) == "127.0.0.1"
+    assert key({"CF-Connecting-IP": "2001:db8:1:2:3::4"}) == "2001:db8:1:2::/64"
+
+
+def test_github_pages_build_and_cross_origin_access(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    env = {**os.environ, "REFLINT_CORS_ORIGINS": "https://demo.github.io"}
+    subprocess.run(
+        ["bash", str(root / "deploy/build-pages.sh"), "https://api.example.com", str(tmp_path)], check=True
+    )
+    page = (tmp_path / "index.html").read_text(encoding="utf-8")
+    assert '="/' not in page  # 页面在子路径下，不能用绝对路径
+    assert 'REFLINT_API = "https://api.example.com"' in (tmp_path / "static/config.js").read_text(encoding="utf-8")
+
+    script = """
+import asyncio, httpx
+from reflint import web
+async def main():
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web.app), base_url="http://t") as c:
+        for origin in ("https://demo.github.io", "https://other.example"):
+            r = await c.options("/api/jobs/x", headers={"Origin": origin,
+                "Access-Control-Request-Method": "DELETE", "Access-Control-Request-Headers": "content-type"})
+            g = await c.get("/api/jobs/x", headers={"Origin": origin})
+            print(r.status_code, g.status_code, g.headers.get("access-control-allow-origin"))
+asyncio.run(main())
+"""
+    out = subprocess.run([sys.executable, "-c", script], env=env, check=True, capture_output=True, text=True).stdout
+    assert out.splitlines() == ["200 404 https://demo.github.io", "400 404 None"]

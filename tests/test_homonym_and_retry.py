@@ -13,7 +13,7 @@ from reflint.report import to_markdown
 from reflint.sources.base import SourceError
 from reflint.sources.crossref import CrossrefSource
 
-from conftest import ATTENTION, FakeSource
+from conftest import ATTENTION, OTHER, FakeSource
 
 ZH_BOOK = Candidate(source="fake", title="机器学习", authors=["丰 郭"], year=2018, url="https://example.org/w1")
 
@@ -72,7 +72,7 @@ def test_homonym_is_unverified_without_fix_suggestion():
     ref = parse_item("周志华. 机器学习[M]. 北京: 清华大学出版社, 2016.")
     r = Checker(sources=[FakeSource(records=[ZH_BOOK])]).check(ref)
     assert r.status == Status.UNVERIFIED and r.best is None
-    assert any("同名记录" in reason and "丰 郭" in reason for reason in r.reasons)
+    assert any("题名相同或相近的记录" in reason and "丰 郭" in reason for reason in r.reasons)
     assert "```bibtex" not in to_markdown([r])
 
 
@@ -103,6 +103,42 @@ def test_specific_title_with_wrong_authors_is_still_mismatch():
     ref = Reference(raw="", title=ATTENTION.title, authors=["Hinton G"], year=2017)
     r = Checker(sources=[FakeSource(records=[ATTENTION])]).check(ref)
     assert r.status == Status.METADATA_MISMATCH
+
+
+def test_similar_title_by_authors_in_another_script_is_homonym():
+    record = Candidate(source="fake", title="GAN（Generative Adversarial Nets）", authors=["柴田 淳司"], year=2017)
+    ref = Reference(raw="", title="Generative adversarial nets", authors=["I. Goodfellow"], year=2014)
+    r = Checker(sources=[FakeSource(records=[record])]).check(ref)
+    assert r.status == Status.UNVERIFIED and r.best is None
+
+
+def test_similar_title_with_other_first_author_is_not_the_same_work():
+    record = Candidate(
+        source="fake", title="Conditional Generative Adversarial Nets", authors=["Mehdi Mirza", "Simon Osindero"], year=2014
+    )
+    ref = Reference(raw="", title="Generative adversarial nets", authors=["I. Goodfellow", "M. Mirza"], year=2014)
+    r = Checker(sources=[FakeSource(records=[record])]).check(ref)
+    assert r.status == Status.UNVERIFIED and r.best is None
+
+
+# ---- 标识符写成了别的文献的 ----
+
+
+def test_right_title_with_doi_of_another_paper_is_mismatch():
+    """匹配记录本身没有 DOI（如 arXiv）时，也要指出 DOI 写错了。"""
+    preprint = Candidate(source="arxiv", title=OTHER.title, authors=OTHER.authors, year=2015)
+    ref = Reference(raw="", title=OTHER.title, authors=["He K"], year=2016, doi=ATTENTION.doi)
+    r = Checker(sources=[FakeSource(records=[preprint], dois={ATTENTION.doi: ATTENTION})]).check(ref)
+    assert r.status == Status.METADATA_MISMATCH
+    assert any("指向另一篇文献" in reason and ATTENTION.title in reason for reason in r.reasons)
+
+
+def test_doi_record_in_another_language_is_not_a_wrong_target():
+    english = Candidate(source="fake", title="Survey on Pre-training Systems", authors=["Li Si"], year=2022, doi="10.1/zh")
+    chinese = Candidate(source="fake", title="预训练系统关键技术综述", authors=["李四"], year=2022)
+    ref = Reference(raw="", title=chinese.title, authors=["李四"], year=2022, doi="10.1/zh", lang="zh")
+    r = Checker(sources=[FakeSource(records=[chinese], dois={"10.1/zh": english})]).check(ref)
+    assert r.status == Status.VERIFIED
 
 
 # ---- 提前停止 ----
@@ -172,11 +208,14 @@ def test_long_retry_after_fails_immediately():
 
 def test_throttle_spaces_requests_per_host(monkeypatch):
     slept = []
+    monkeypatch.setattr(net, "_shared_next", {})
     monkeypatch.setattr(net.time, "monotonic", lambda: 100.0)
     monkeypatch.setattr(net.time, "sleep", slept.append)
     monkeypatch.delenv("REFLINT_MAILTO", raising=False)
-    client = SafeClient()
-    for host in ("api.crossref.org", "api.crossref.org", "api.openalex.org"):
-        client._throttle(host)
-    client.close()
+    first, second = SafeClient(), SafeClient()  # 两个同时运行的任务共用限速
+    first._throttle("api.crossref.org")
+    second._throttle("api.crossref.org")
+    second._throttle("api.openalex.org")
+    first.close()
+    second.close()
     assert slept == [1.0]  # Crossref 第二次请求等 1 秒，OpenAlex 不受影响

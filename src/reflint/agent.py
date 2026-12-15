@@ -16,7 +16,7 @@ TODO(agent): 回退到网页检索找出版证据（需要另行设计白名单�
 from __future__ import annotations
 
 import re
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Callable, Iterable, List, Optional, Tuple
 
 from .llm import LLM, LLMError, NullLLM
@@ -89,10 +89,20 @@ class Checker:
         result.llm = uses
         return result
 
-    def check_all(self, refs: Iterable[Reference]) -> List[CheckResult]:
-        refs = list(refs)
-        with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
-            return list(pool.map(self.check, refs))
+    def check_all(
+        self, refs: Iterable[Reference], on_progress: Optional[Callable[[int], None]] = None
+    ) -> List[CheckResult]:
+        """on_progress 每完成一条调用一次，参数是已完成条数；它抛出异常时，还没开始的条目不再核查。"""
+        pool = ThreadPoolExecutor(max_workers=self.max_workers)
+        try:
+            futures = [pool.submit(self.check, ref) for ref in refs]
+            for done, future in enumerate(as_completed(futures), 1):
+                future.result()
+                if on_progress is not None:
+                    on_progress(done)
+            return [future.result() for future in futures]
+        finally:
+            pool.shutdown(cancel_futures=True)
 
     def close(self) -> None:
         if self._own_client:

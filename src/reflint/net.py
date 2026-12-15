@@ -48,6 +48,10 @@ ARXIV_HOST = "export.arxiv.org"
 CROSSREF_HOST = "api.crossref.org"
 _arxiv_lock = threading.Lock()
 _arxiv_last = 0.0
+# 各数据库按来源 IP 限速，所以同一进程里的所有 SafeClient 共用一份时间表，
+# 网页端同时运行多个任务时总速率也不会超限。
+_shared_next: Dict[str, float] = {}
+_shared_lock = threading.Lock()
 
 
 class EgressDenied(RuntimeError):
@@ -85,8 +89,9 @@ class SafeClient:
         self.min_interval = min_interval
         self._custom_transport = transport is not None
         self._host_intervals = {} if self._custom_transport else {CROSSREF_HOST: _crossref_interval()}
-        self._next: Dict[str, float] = {}  # 每个域名下一次可以发请求的时间
-        self._lock = threading.Lock()
+        # 每个域名下一次可以发请求的时间
+        self._next: Dict[str, float] = {} if self._custom_transport else _shared_next
+        self._lock = threading.Lock() if self._custom_transport else _shared_lock
         self._client = httpx.Client(
             timeout=timeout,
             headers={"User-Agent": _user_agent()},
@@ -115,13 +120,18 @@ class SafeClient:
         if slot > now:  # 在锁外等待，一个域名限速不拖慢其他域名
             time.sleep(slot - now)
 
-    def get(self, url: str, params: Optional[Mapping[str, str]] = None) -> httpx.Response:
+    def get(
+        self,
+        url: str,
+        params: Optional[Mapping[str, str]] = None,
+        headers: Optional[Mapping[str, str]] = None,
+    ) -> httpx.Response:
         self.check(url, params)
         host = urlsplit(url).hostname or ""
         if host == ARXIV_HOST and not self._custom_transport:
             return self._get_arxiv(url, params)
         self._throttle(host)
-        return self._client.get(url, params=params)
+        return self._client.get(url, params=params, headers=headers)
 
     def post_json(
         self, url: str, payload: Any, headers: Optional[Mapping[str, str]] = None

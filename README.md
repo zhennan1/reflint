@@ -42,11 +42,13 @@ uv run uvicorn reflint.web:app --reload            # 打开 http://127.0.0.1:800
 
 在同一页面粘贴参考文献，或上传 UTF-8 的 `.bib`。先预览条数和题名，再确认发起核查。报告支持按四态筛选、展开证据和字段差异，并下载完整 Markdown 或 JSON。可用 [发布演示样例](examples/release-demo.bib) 体验，其中 ResNet 引用的年份特意写错。Web 的 PDF 上传列入后续开发，文本型 PDF 仍可使用 CLI 核查。
 
-Web 单次最多处理 200 条、100,000 字符。应用在内存中读取上传文件，预览阶段不请求外部数据库。确认核查后，从引用中提取题名、作者和标识符，按白名单发出只读查询。请仅提交参考文献列表；报告用于作者自查，不应作为学术不端认定依据。
+Web 单次最多处理 200 条、100,000 字符。核查在后台排队进行，页面显示进度，可以取消。输入和报告只存在内存中，报告在核查结束 30 分钟后删除；预览阶段不请求外部数据库。确认核查后，从引用中提取题名、作者和标识符，按白名单发出只读查询。请仅提交参考文献列表；报告用于作者自查，不应作为学术不端认定依据。
+
+公开部署的步骤和访问限制见 [deploy/README.md](deploy/README.md)。
 
 部署时建议设置 `REFLINT_MAILTO=<联系邮箱>`，Crossref 会把带联系方式的请求分到更稳定的"礼貌池"。不设置时，Crossref 限速为每秒 1 次。
 
-OpenAlex 匿名访问按 IP 计每日额度，2026-12-13 实测约为每天 100 次检索。为节省额度，某个数据源已经给出题名一致、没有严重字段差异的记录后，不再查其余数据源。额度用完时，报告会写明 OpenAlex 查询失败。
+OpenAlex 匿名访问按 IP 计每日额度，2026-12-13 实测约为每天 100 次检索。在 [OpenAlex](https://openalex.org/settings/api-key) 免费申请 key 并设置 `OPENALEX_API_KEY` 后，额度是匿名的 10 倍。为节省额度，某个数据源已经给出题名一致、没有严重字段差异的记录后，不再查其余数据源。额度用完时，报告会写明 OpenAlex 查询失败。
 
 ## LLM 辅助（可选）
 
@@ -130,7 +132,8 @@ uv run reflint check refs.bib --llm
 | LLM 只收到单条参考文献；提取的字段必须出现在原文中；LLM 不能产生"疑似虚构" | `llm.py`、`agent.py` | `tests/test_llm.py` |
 | 模型服务只访问配置的一个地址（https；本机服务可用 http），只 POST 到对应接口，不跟随重定向，请求体有上限 | `net.py`、`llm_anthropic.py`、`llm_chat.py` | `tests/test_llm.py` |
 | 报告带用途声明；不提供"一键替换成真文献" | `report.py` | `tests/test_matching_report.py` |
-| Web 输入在内存中处理，预览不触发数据库查询 | `web.py` | `tests/test_web.py` |
+| Web 输入在内存中处理，预览不触发数据库查询；报告到期自动删除 | `web.py`、`jobs.py` | `tests/test_web.py`、`tests/test_jobs.py` |
+| Web 限制每个来源地址的核查条数、同时进行的任务数和总排队数 | `jobs.py` | `tests/test_jobs.py` |
 
 ## 开发
 
@@ -156,9 +159,11 @@ src/reflint/
   report.py      Markdown / JSON 报告
   cli.py         命令行
   web.py         Web 界面
+  jobs.py        Web 后台任务：排队、进度、取消、访问限制
   static/        Web 工作台 HTML、CSS 和 JavaScript
 tests/           单元测试（用假数据源，不联网）
 eval/            评测脚本与数据
+deploy/          部署脚本和说明
 docs/            调研记录
 ```
 

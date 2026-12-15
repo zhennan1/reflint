@@ -67,8 +67,13 @@ class Source(ABC):
     # HTTP 401/403 时附在错误信息后的提示，需要 key 的源填写
     auth_hint: str = ""
 
+    # 附在每次 GET 上的请求头，需要 key 的源填写。key 放在请求头里，不会进入网址和日志
+    get_headers: Optional[Mapping[str, str]] = None
+
     def _get(self, url: str, params: Optional[dict] = None) -> Optional[httpx.Response]:
-        return self._send(lambda: self.client.get(url, params=params), none_on_404=True)
+        return self._send(
+            lambda: self.client.get(url, params=params, headers=self.get_headers), none_on_404=True
+        )
 
     def _post_json(self, url: str, payload: Any, headers: Optional[Mapping[str, str]] = None) -> httpx.Response:
         r = self._send(lambda: self.client.post_json(url, payload, headers=headers), none_on_404=False)

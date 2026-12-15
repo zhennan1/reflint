@@ -48,6 +48,7 @@ class ArxivSource(Source):
     name = "arxiv"
     languages = frozenset({"en"})
     identifiers = frozenset({"arxiv"})
+    max_network_retries = 1  # arXiv 只允许单连接，一条反复超时会拖住所有任务
 
     def resolve_arxiv(self, arxiv_id: str) -> Resolution:
         r = self._get(API, {"id_list": arxiv_id})
@@ -57,5 +58,9 @@ class ArxivSource(Source):
         return Resolution(found=True, candidate=found[0])
 
     def search(self, ref: Reference, query: str, limit: int = 5) -> List[Candidate]:
+        if ref.authors and query.endswith(" " + ref.authors[0]):
+            # "主标题 第一作者"这种检索式放进题名短语里不可能命中，arXiv 还常常因此超时；
+            # 加作者条件只会缩小题名检索的结果，所以直接跳过
+            raise NotImplementedError
         r = self._get(API, {"search_query": f'ti:"{query}"', "max_results": str(limit)})
         return _entries(r.text) if r is not None else []
