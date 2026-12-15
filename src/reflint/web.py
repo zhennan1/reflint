@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
+import ipaddress
 import logging
 import os
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import List, Optional
+from typing import Callable, List, Optional
 from urllib.parse import parse_qs
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
 from .agent import Checker
+from .jobs import DONE, FAILED, Job, JobCancelled, JobQueue, JobRejected
 from .llm import BACKENDS as LLM_BACKENDS, LLMConfigError, from_env as llm_from_env
 from .models import CheckResult, Reference, Status
 from .parsing import parse_text
@@ -27,7 +32,42 @@ INPUT_FORMATS = {"text/plain": "auto", "text/x-bibtex": "bibtex"}
 # 部署者设置 REFLINT_LLM=anthropic 或 openai 才启用 LLM 辅助，默认不启用
 
 logger = logging.getLogger(__name__)
-app = FastAPI(title="reflint")
+
+
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        return default
+    if not value.isdigit() or int(value) < minimum:
+        raise RuntimeError(f"环境变量 {name} 应为不小于 {minimum} 的整数")
+    return int(value)
+
+
+jobs = JobQueue(
+    max_running=_env_int("REFLINT_MAX_RUNNING_JOBS", 2),
+    max_queued=_env_int("REFLINT_MAX_QUEUED_JOBS", 20, 0),
+    max_active_per_client=_env_int("REFLINT_MAX_ACTIVE_PER_IP", 3),
+    refs_per_hour=_env_int("REFLINT_REFS_PER_HOUR", 600, 0),
+    ttl=_env_int("REFLINT_JOB_TTL_MINUTES", 30) * 60,
+)
+
+
+@asynccontextmanager
+async def _lifespan(_: FastAPI):
+    yield
+    jobs.shutdown()
+
+
+app = FastAPI(title="reflint", lifespan=_lifespan)
+# 页面放在其他网站（如 GitHub Pages）时，把它的来源写进 REFLINT_CORS_ORIGINS，多个用逗号分隔
+CORS_ORIGINS = [o.strip() for o in os.environ.get("REFLINT_CORS_ORIGINS", "").split(",") if o.strip()]
+if CORS_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=CORS_ORIGINS,
+        allow_methods=["GET", "POST", "DELETE"],
+        allow_headers=["Content-Type"],
+    )
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
 
@@ -39,8 +79,10 @@ async def response_headers(request: Request, call_next):
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
     )
-    if request.method == "POST":
+    if request.method != "GET" or request.url.path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store"
+    else:  # 每次校验版本，更新后不会新旧混用；private 让 Cloudflare 等 CDN 不缓存
+        response.headers["Cache-Control"] = "private, no-cache"
     return response
 
 
@@ -106,15 +148,77 @@ def _llm_disclosure() -> Optional[dict]:
         llm.close()
 
 
-def _check(refs: List[Reference], allow_llm: bool = True) -> List[CheckResult]:
+def _check(
+    refs: List[Reference],
+    allow_llm: bool = True,
+    on_progress: Optional[Callable[[int], None]] = None,
+) -> List[CheckResult]:
     llm = _make_llm() if allow_llm else None
     checker = Checker(llm=llm) if llm is not None else Checker()
     try:
-        return checker.check_all(refs)
+        return checker.check_all(refs, on_progress=on_progress)
     finally:
         checker.close()
         if llm is not None:
             llm.close()
+
+
+def _client_key(request: Request) -> str:
+    """用来限制访问频率的来源地址。
+
+    经反向代理部署时，用 REFLINT_CLIENT_IP_HEADER 指定代理写入真实地址的请求头
+    （Cloudflare 为 CF-Connecting-IP）。只有应用不能被绕过代理直接访问时才应设置。
+    """
+    header = os.environ.get("REFLINT_CLIENT_IP_HEADER", "").strip()
+    value = request.headers.get(header, "").strip() if header else ""
+    if not value:
+        value = request.client.host if request.client else "unknown"
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return "unknown"
+    if address.version == 6:  # 一个用户通常分到整个 /64
+        return str(ipaddress.ip_network((address, 64), strict=False))
+    return str(address)
+
+
+def _submit(request: Request, refs: List[Reference], allow_llm: bool = True) -> Job:
+    try:
+        return jobs.submit(
+            _client_key(request), len(refs), lambda progress: _check(refs, allow_llm, progress)
+        )
+    except JobRejected as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
+
+
+async def _wait(job: Job) -> List[CheckResult]:
+    try:
+        return await asyncio.wrap_future(job.future)
+    except (JobCancelled, asyncio.CancelledError):
+        raise
+    except Exception as exc:
+        raise HTTPException(500, "核查过程中出现错误，请稍后重试。") from exc
+
+
+def _report(results: List[CheckResult]) -> dict:
+    counts = summarize(results)
+    return {
+        "notice": USAGE_NOTICE,
+        "statuses": [
+            {"value": status.value, "label": status.label_zh, "count": counts[status]}
+            for status in Status
+        ],
+        "results": [result.to_dict() for result in results],
+        "markdown": to_markdown(results),
+        "json_report": to_json(results),
+    }
+
+
+def _job_or_404(job_id: str) -> Job:
+    job = jobs.get(job_id)
+    if job is None:
+        raise HTTPException(404, "任务不存在或已过期，请重新核查。")
+    return job
 
 
 @app.post("/api/preview")
@@ -134,21 +238,40 @@ async def preview(request: Request):
     }
 
 
+@app.post("/api/jobs", status_code=202)
+async def create_job(request: Request):
+    """提交核查，立即返回任务编号；页面随后轮询进度。"""
+    refs = await _read_references(request)
+    await run_in_threadpool(_llm_disclosure)  # LLM 配置有误时在排队前就报错
+    job = _submit(request, refs)
+    return {"id": job.id, "total": job.total}
+
+
+@app.get("/api/jobs/{job_id}")
+def job_status(job_id: str):
+    job = _job_or_404(job_id)
+    state = job.state
+    return {
+        "state": state,
+        "done": job.done,
+        "total": job.total,
+        "ahead": jobs.ahead(job),
+        "error": "核查过程中出现错误，请稍后重试。" if state == FAILED else None,
+        "report": _report(job.result) if state == DONE else None,
+    }
+
+
+@app.delete("/api/jobs/{job_id}", status_code=204)
+def cancel_job(job_id: str):
+    jobs.cancel(_job_or_404(job_id))
+
+
 @app.post("/api/check")
 async def check_api(request: Request):
+    """一次请求等到全部查完，供脚本调用。与后台任务共用排队和访问限制。"""
     refs = await _read_references(request)
-    results = await run_in_threadpool(_check, refs)
-    counts = summarize(results)
-    return JSONResponse({
-        "notice": USAGE_NOTICE,
-        "statuses": [
-            {"value": status.value, "label": status.label_zh, "count": counts[status]}
-            for status in Status
-        ],
-        "results": [result.to_dict() for result in results],
-        "markdown": to_markdown(results),
-        "json_report": to_json(results),
-    })
+    await run_in_threadpool(_llm_disclosure)
+    return JSONResponse(_report(await _wait(_submit(request, refs))))
 
 
 @app.post("/check", response_class=HTMLResponse, include_in_schema=False)
@@ -165,5 +288,5 @@ async def check(request: Request):
         raise HTTPException(422, "缺少参考文献文本。")
     refs = await run_in_threadpool(_parse, fields["text"][0])
     # 这个入口没有预览步骤，无法事先告知用户条目会发给模型服务，所以不用 LLM
-    results = await run_in_threadpool(_check, refs, False)
+    results = await _wait(_submit(request, refs, allow_llm=False))
     return HTMLResponse("<pre>" + html.escape(to_markdown(results)) + "</pre>")

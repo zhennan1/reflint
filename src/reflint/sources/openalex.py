@@ -1,8 +1,14 @@
-"""OpenAlex：覆盖面最广的开放学术图谱，含部分中文期刊（约 37% 的中文核心期刊）。"""
+"""OpenAlex：覆盖面最广的开放学术图谱，含部分中文期刊（约 37% 的中文核心期刊）。
+
+匿名访问按 IP 计额度，每天约 100 次检索；在 https://openalex.org/settings/api-key 免费申请 key，
+通过环境变量 OPENALEX_API_KEY 提供后约为每天 1000 次。按 DOI 查询不计额度。
+（https://help.openalex.org/how-to-use-the-api/rate-limits-and-authentication）
+"""
 
 from __future__ import annotations
 
-from typing import List
+import os
+from typing import List, Optional
 
 from ..models import Candidate, Reference
 from .base import Resolution, Source
@@ -31,6 +37,12 @@ class OpenAlexSource(Source):
     name = "openalex"
     languages = frozenset({"en", "zh"})
     identifiers = frozenset({"doi"})
+    auth_hint = "，请检查 OPENALEX_API_KEY"
+
+    def __init__(self, client, api_key: Optional[str] = None) -> None:
+        super().__init__(client)
+        key = (os.environ.get("OPENALEX_API_KEY", "") if api_key is None else api_key).strip()
+        self.get_headers = {"Authorization": f"Bearer {key}"} if key else None
 
     def resolve_doi(self, doi: str) -> Resolution:
         data = self._get_json(f"{API}/doi:{doi}")

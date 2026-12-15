@@ -5,6 +5,7 @@
      注册信息和万方；arXiv ID → arXiv）；
   2. 按语言选数据源，用标题检索；
   3. 没找到可信匹配时改写检索式重查（去副标题、加第一作者）；
+     一旦找到题名一致、没有严重字段差异的记录就停止，不再查其余数据源；
   4. 收集到的证据交给 verdict.decide() 做确定性判定；
   5. 标题相近但不确定时，可选地请 LLM 判断是否同一文献；判断只写进依据，不改变结论。
 
@@ -15,15 +16,15 @@ TODO(agent): 回退到网页检索找出版证据（需要另行设计白名单�
 from __future__ import annotations
 
 import re
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Callable, Iterable, List, Optional, Tuple
 
 from .llm import LLM, LLMError, NullLLM
-from .matching import SAME_TITLE, compare
-from .models import AttemptStatus, CheckResult, LLMUse, Reference, SourceAttempt, Status
+from .matching import SAME_TITLE, compare, is_homonym
+from .models import AttemptStatus, CheckResult, FieldDiff, LLMUse, Reference, SourceAttempt, Status
 from .net import EgressDenied, SafeClient
 from .sources import Source, SourceError, default_sources
-from .verdict import Evidence, best_match, decide
+from .verdict import Evidence, best_match, decide, is_clean_match
 
 
 def query_variants(ref: Reference) -> List[str]:
@@ -80,13 +81,7 @@ class Checker:
         ev = Evidence()
         self._resolve_identifiers(ref, ev)
 
-        for query in query_variants(ref):
-            for src in self.plan_sources(ref):
-                self._search(src, ref, query, ev)
-            _, sim, _ = best_match(ref, ev.identifier_hits + ev.search_hits)
-            if sim >= SAME_TITLE:
-                break  # 已有可信匹配，不再改写检索式
-
+        self._search_titles(ref, ev)
         result = decide(ref, ev)
         if from_llm:
             _cap_llm_parsed(result)
@@ -94,10 +89,20 @@ class Checker:
         result.llm = uses
         return result
 
-    def check_all(self, refs: Iterable[Reference]) -> List[CheckResult]:
-        refs = list(refs)
-        with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
-            return list(pool.map(self.check, refs))
+    def check_all(
+        self, refs: Iterable[Reference], on_progress: Optional[Callable[[int], None]] = None
+    ) -> List[CheckResult]:
+        """on_progress 每完成一条调用一次，参数是已完成条数；它抛出异常时，还没开始的条目不再核查。"""
+        pool = ThreadPoolExecutor(max_workers=self.max_workers)
+        try:
+            futures = [pool.submit(self.check, ref) for ref in refs]
+            for done, future in enumerate(as_completed(futures), 1):
+                future.result()
+                if on_progress is not None:
+                    on_progress(done)
+            return [future.result() for future in futures]
+        finally:
+            pool.shutdown(cancel_futures=True)
 
     def close(self) -> None:
         if self._own_client:
@@ -138,6 +143,22 @@ class Checker:
                     ev.attempts.append(SourceAttempt(src.name, action, value, AttemptStatus.NOT_FOUND, res.note))
                 else:
                     ev.attempts.append(SourceAttempt(src.name, action, value, AttemptStatus.MISS, res.note))
+
+    def _search_titles(self, ref: Reference, ev: Evidence) -> None:
+        def best() -> Tuple[float, List[FieldDiff]]:
+            pool = ev.identifier_hits + ev.search_hits
+            _, sim, diffs = best_match(ref, [c for c in pool if not is_homonym(ref, c)])
+            return sim, diffs
+
+        if is_clean_match(*best()):
+            return  # 按标识符已经核实
+        for query in query_variants(ref):
+            for src in self.plan_sources(ref):
+                self._search(src, ref, query, ev)
+                if is_clean_match(*best()):
+                    return  # 结论已定，不再消耗其余数据源的额度
+            if best()[0] >= SAME_TITLE:
+                return  # 题名已对上，只是字段有出入，不再改写检索式
 
     def _search(self, src: Source, ref: Reference, query: str, ev: Evidence) -> None:
         try:
